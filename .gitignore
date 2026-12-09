@@ -9,3 +9,10 @@ dist/
 .DS_Store
 /output/
 /private/
+tests/fixtures/*-CMM-draft*.xlsx
+*.zip
+*.xlsx
+*.pdf
+!tests/fixtures/form3-candidate.xlsx
+!tests/fixtures/form3-v512.xlsx
+!tests/fixtures/geopak.pdf

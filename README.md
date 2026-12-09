@@ -3,3 +3,72 @@
 Local, deterministic transfer of verified CMM measurements into a new draft Form 3 workbook. A&M retains review and sign-off.
 
 This public repository contains only synthetic fixtures and newly authored project material.
+
+PR1 is a source-run, diameter-only slice for review. It does not establish compatibility with A&M's current master, and it does not approve a FAIR. Read the [MVP specification and numbered acceptance criteria](docs/spec.md) and [delivery plan](docs/delivery-plan.md).
+
+## Install for the synthetic trial
+
+Use Python 3.12 from python.org with Tk support for the desktop window. The headless CLI and tests do not require Tk. These instructions install into a local virtual environment; no Excel installation is needed for processing.
+
+macOS:
+
+```sh
+python3.12 -m venv .venv
+source .venv/bin/activate
+```
+
+Windows PowerShell:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+Then, on either system:
+
+```sh
+python -m pip install --require-hashes -r requirements-dev.lock
+python -m pip install --no-deps --no-build-isolation -e .
+python -m pytest -q
+python -m am_cmm
+```
+
+In the window select `tests/fixtures/form3-candidate.xlsx` and `tests/fixtures/geopak.pdf`, click **Transfer results**, then **Open draft**. Repeat using `tests/fixtures/form3-v512.xlsx`. The window chooses a new `-CMM-draft.xlsx` name beside the selected workbook, adding a counter when necessary. Keep generated drafts private and outside commits.
+
+## Try the same service without a window
+
+```sh
+python -m am_cmm transfer --form3 tests/fixtures/form3-candidate.xlsx --report tests/fixtures/geopak.pdf --output output/draft-candidate.xlsx
+python -m am_cmm transfer --form3 tests/fixtures/form3-v512.xlsx --report tests/fixtures/geopak.pdf --output output/draft-v512.xlsx
+```
+
+Outputs must not already exist. Exit code 0 means a draft was produced without a document-wide block; individual cases may still require review. Exit code 2 means a document-wide block or input/output error. A document-wide block creates a review-only draft when the source workbook is readable and supported. Errors that prevent safely copying the workbook do not publish output.
+
+PR1 publishes atomically using a hard link. Save to a local filesystem that supports hard links, such as APFS or NTFS. Unsupported destination storage fails without replacing a file; removable/network volumes need separate verification.
+
+Expected results:
+
+| Input | Transferred Results / Tooling | Ambiguous Results / Tooling |
+| --- | --- | --- |
+| Candidate: `AS9102 Form 3` | G17 text `10.0042` / J17 `CMM` | G18 / J18 blank |
+| v5.12-like: `Sheet1` | F17 text `10.0042` / I17 `CMM` | F18 / I18 blank |
+
+Each draft retains text `25.0500`, numeric zero and the blank-display formula in the next three Results cells. CMM Review lists both Char 13 readings (5.0040, 5.0060; CMM Lines 110 and 120), the preserved entries and the one transferred reading with report hash, PDF page 1, CMM Line 100, visual lines 7–8 and Actual source column. Neither input file changes.
+
+## Supported scope
+
+- Discover the unique Form 3 worksheet and column/merged anchors using numbered headings. Sheet name and coordinates are not trusted. Neither synthetic layout represents a confirmed current A&M master.
+- Match explicit Dim No. to Char No. Only validated Diameter, millimetre, nominal and tolerance pairs transfer, from Actual with printed precision retained.
+- Duplicate readings, conflicting types/specifications, missing Actual and unsupported conventions stay blank with reasons. Report order never resolves a match.
+- Conflicting document identity or malformed/incomplete measurement content blocks all measurement writes. A verified out-of-tolerance value still transfers and is flagged.
+- Require a common explicitly labelled drawing or part identifier; never equate the two labels. Missing revision/serial warns. Real-job identity policy needs Quality confirmation.
+- Use one English, two-line, text-based GEOPAK layout with explicit units and page numbering. This is not a general PDF/OCR importer. Handwritten amendments are outside the supported input contract.
+- Preserve existing content and original ZIP parts through narrow OOXML edits. Existing output paths, signed/encrypted/macro-enabled and unsupported workbooks are rejected.
+
+## Fixture provenance and manual checks
+
+All fixtures were generated from scratch by `tools/generate_fixtures.py`. The image is a synthetic geometric mark; PDF/XLSX metadata uses synthetic authors and identifiers. Regenerate with `python tools/generate_fixtures.py`. Private source archives, reports and workbooks are not included.
+
+Automated checks exercise the public transfer service and real synthetic PDF/XLSX files, plus the CLI. The CI matrix runs Python 3.12 on Windows and macOS. A passing headless test does not verify desktop appearance or Excel behaviour.
+
+Before a real pilot, manually verify on both operating systems: file pickers, Transfer/Open draft, long paths, desktop progress/errors, Excel opening without a repair warning, formula recalculation, visual/print fidelity and source-column conventions. PR1 provides no packaged installer and performs no completed-job pilot.
