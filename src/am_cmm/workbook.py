@@ -368,19 +368,20 @@ def _read_metadata(package, sheet, header):
     candidates = defaultdict(dict)
     for point in sorted(sheet.cells):
         row, col = point
-        if row >= header:
-            break
         key = _metadata_label(sheet.value(point))
         if key is None:
             continue
+        header_only = key != 'units'
+        if header_only and row >= header:
+            continue
         bounds = sheet.bounds(point)
-        if bounds.corner != point or bounds.end[0] >= header:
+        if bounds.corner != point or (header_only and bounds.end[0] >= header):
             continue
         for adjacent in ((row, bounds.end[1] + 1), (bounds.end[0] + 1, col)):
-            if adjacent[0] >= header:
+            if header_only and adjacent[0] >= header:
                 continue
             value_bounds = sheet.bounds(adjacent)
-            if value_bounds.end[0] >= header:
+            if header_only and value_bounds.end[0] >= header:
                 continue
             anchor = value_bounds.corner
             value = sheet.value(anchor)

@@ -72,6 +72,37 @@ def test_metadata_pair_cannot_cross_discovered_heading_row(tmp_path, crossing):
 
 
 @pytest.mark.parametrize(
+    ("label", "value", "merge"),
+    [
+        pytest.param("N24", "O24", None, id="body-label"),
+        pytest.param("N15", "N16", None, id="value-on-heading-row"),
+        pytest.param("N15", "N17", "N15:N16", id="merged-label-with-value-below-heading"),
+        pytest.param("N15", "O15", "O15:O16", id="merged-value-crossing-heading"),
+    ],
+)
+def test_conflicting_measurement_units_still_block_writes_anywhere_on_form(tmp_path, label, value, merge):
+    def mutate(_, form):
+        form[label] = "Measurement Units"
+        form[value] = "in"
+        if merge:
+            form.merge_cells(merge)
+
+    source = make_workbook(tmp_path / "form.xlsx", mutate=mutate)
+    output = tmp_path / "draft.xlsx"
+
+    outcome = transfer(source, PDF, output)
+
+    assert outcome.transferred == 0
+    assert outcome.blocked
+    draft = load_workbook(output)
+    form = draft["AS9102 Form 3"]
+    assert form["G17"].value is None
+    assert form["J17"].value is None
+    assert any("competing values for units" in reason and f"AS9102 Form 3!{value}" in reason
+               for reason in _review_reasons(draft))
+
+
+@pytest.mark.parametrize(
     ("shifted", "formula"),
     [(False, "=Metadata!A2"), (True, "=Metadata!A2"), (False, "=P24")],
 )
