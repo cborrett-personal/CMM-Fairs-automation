@@ -314,8 +314,8 @@ def test_measurement_page_can_link_via_explicit_labelled_pair_on_another_page(tm
     assert load_workbook(output)["AS9102 Form 3"]["G17"].value == "10.0042"
 
 
-@pytest.mark.parametrize("table_image", [False, True], ids=["header-logo", "second-diameter-in-table"])
-def test_pdf_image_blocks_only_when_it_intersects_measurement_table(tmp_path, table_image):
+@pytest.mark.parametrize("image_location", ["header-logo", "actual-heading-overlay", "second-diameter-in-table"])
+def test_pdf_image_blocks_only_when_it_intersects_measurement_table(tmp_path, image_location):
     pdf = tmp_path / "image-report.pdf"
     canvas = Canvas(str(pdf), pagesize=(595, 842), invariant=True)
     canvas.setFont("Helvetica", 9)
@@ -331,12 +331,16 @@ def test_pdf_image_blocks_only_when_it_intersects_measurement_table(tmp_path, ta
     ):
         for x, token in zip((30, 65, 100, 280, 350, 420, 490), row, strict=True):
             canvas.drawString(x, y, token)
-    if table_image:
+    if image_location == "second-diameter-in-table":
         image = Image.new("RGB", (510, 26), "white")
         draw = ImageDraw.Draw(image)
         draw.text((0, 0), "12    200    CIRCLE_7                    10.000    +0.010    10.0089    0.0089", fill="black")
         draw.text((0, 12), "      7      Diameter                             -0.000", fill="black")
         canvas.drawInlineImage(image, 30, 630)
+    elif image_location == "actual-heading-overlay":
+        image = Image.new("RGB", (60, 15), "white")
+        ImageDraw.Draw(image).text((1, 0), "Error", fill="black")
+        canvas.drawInlineImage(image, 420, 737)
     else:
         image = Image.new("RGB", (36, 16), "#204960")
         canvas.drawInlineImage(image, 520, 800)
@@ -344,8 +348,8 @@ def test_pdf_image_blocks_only_when_it_intersects_measurement_table(tmp_path, ta
     output = tmp_path / "draft.xlsx"
     outcome = transfer(FIXTURES / "form3-candidate.xlsx", pdf, output)
 
-    assert outcome.blocked is table_image
-    if table_image:
+    assert outcome.blocked is (image_location != "header-logo")
+    if image_location != "header-logo":
         assert outcome.transferred == 0
         rows = _review_rows(_assert_no_candidate_writes(output))
         assert any("PDF_TABLE_IMAGE_UNVERIFIED" in row["Reason"] and "page 1" in row["Reason"].lower() for row in rows)

@@ -43,7 +43,6 @@ class _Word:
     left: float
     right: float
     top: float
-    bottom: float
 
 
 @dataclass(frozen=True)
@@ -56,10 +55,6 @@ class _VisualLine:
     def text(self) -> str:
         return " ".join(word.text for word in self.words)
 
-    @property
-    def bottom(self) -> float:
-        return max(word.bottom for word in self.words)
-
 
 def _visual_lines(page: Page) -> list[_VisualLine]:
     words = page.extract_words(x_tolerance=1, y_tolerance=_LINE_TOLERANCE)
@@ -67,7 +62,7 @@ def _visual_lines(page: Page) -> list[_VisualLine]:
     for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
         if not word["upright"] or word["direction"] != "ltr":
             raise ValueError("unsupported text orientation")
-        item = _Word(word["text"], word["x0"], word["x1"], word["top"], word["bottom"])
+        item = _Word(word["text"], word["x0"], word["x1"], word["top"])
         if not groups or item.top - groups[-1][0].top > _LINE_TOLERANCE:
             groups.append([])
         groups[-1].append(item)
@@ -219,11 +214,10 @@ def _read_page(page: Page, count: int, issues: list[str]) -> tuple[dict[str, str
     if anchors is None:
         issues.append(f"PDF page {number}, lines {header.number}–{detail_header.number}: invalid measurement columns.")
         return metadata, []
-    # The supported table continues to the end of the page, including any
-    # visually present rows beyond the last one in the extracted text.
+    # Images can cover the column headings or add rows beyond the extracted text.
     left = anchors[0] - _ALIGNMENT
     if any(image["x1"] > left and image["x0"] < page.bbox[2]
-           and image["bottom"] > detail_header.bottom and image["top"] < page.bbox[3]
+           and image["bottom"] > header.top and image["top"] < page.bbox[3]
            for image in page.images):
         issues.append(f"PDF_TABLE_IMAGE_UNVERIFIED: PDF page {number} has image content in the measurement table.")
     gap = detail_header.top - header.top
