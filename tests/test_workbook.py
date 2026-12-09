@@ -136,7 +136,8 @@ def test_unverified_identity_never_uses_a_formula_cache_or_display_number_format
     ))
     form = read_form3(source)
     assert form.identities == {'revision': 'A', 'serial': 'SYN-001'}
-    assert len(form.warnings) == 2
+    assert len(form.issues) == 2
+    assert all('WORKBOOK_METADATA_UNVERIFIED' in issue for issue in form.issues)
 
 
 def test_discovers_merged_heading_and_reads_horizontal_metadata_label(tmp_path):

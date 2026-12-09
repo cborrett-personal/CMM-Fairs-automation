@@ -7,7 +7,9 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from openpyxl import load_workbook
+from PIL import Image, ImageDraw
 import pytest
+from reportlab.pdfgen.canvas import Canvas
 
 from am_cmm.service import transfer
 from tools.generate_fixtures import make_pdf, make_workbook
@@ -177,6 +179,179 @@ def test_later_page_identity_conflict_blocks_valid_first_page(tmp_path):
     assert outcome.transferred == 0
     draft = _assert_no_candidate_writes(output)
     assert any("conflicting serial" in row["Reason"] for row in _review_rows(draft))
+
+
+def test_unreferenced_worksheet_cannot_supply_form_identity(tmp_path):
+    def mutate(workbook, form):
+        form["B3"] = '=CONCAT("OTHER","-DRAWING")'
+        archived = workbook.create_sheet("Archived order")
+        archived.sheet_state = "hidden"
+        archived["A3"], archived["B3"] = "Drawing Number", "AM-SYN-001"
+
+    source = make_workbook(tmp_path / "archived-identity.xlsx", mutate=mutate)
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(source, FIXTURES / "geopak.pdf", output)
+
+    assert outcome.blocked and outcome.transferred == 0
+    rows = _review_rows(_assert_no_candidate_writes(output))
+    assert any("WORKBOOK_METADATA_UNVERIFIED" in row["Reason"] and "B3" in row["Reason"] for row in rows)
+
+
+def test_unverified_present_revision_blocks_while_absent_revision_can_warn(tmp_path):
+    def mutate(_, form):
+        form["B4"] = '=CONCAT("B", "1")'
+
+    source = make_workbook(tmp_path / "formula-revision.xlsx", mutate=mutate)
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(source, FIXTURES / "geopak.pdf", output)
+
+    assert outcome.blocked and outcome.transferred == 0
+    rows = _review_rows(_assert_no_candidate_writes(output))
+    assert any("WORKBOOK_METADATA_UNVERIFIED: revision" in row["Reason"] for row in rows)
+
+
+def test_number_format_on_identity_reference_cannot_verify_its_raw_value(tmp_path):
+    def mutate(workbook, form):
+        workbook["Metadata"]["A2"] = 12
+        form["B3"].number_format = "0000"
+
+    source = make_workbook(tmp_path / "formatted-identity.xlsx", mutate=mutate)
+    pdf = make_pdf(tmp_path / "drawing-12.pdf", header_overrides={"drawing": "Drawing No.: 12"})
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(source, pdf, output)
+
+    assert outcome.blocked and outcome.transferred == 0
+    rows = _review_rows(_assert_no_candidate_writes(output))
+    assert any("WORKBOOK_METADATA_UNVERIFIED: drawing" in row["Reason"] for row in rows)
+
+
+def test_competing_adjacent_identity_values_are_ambiguous(tmp_path):
+    def mutate(_, form):
+        form["A3"], form["B3"] = "1. Part Number", "AM-SYN-001"
+        form["A4"], form["B4"] = "DIFFERENT-PART", None
+
+    source = make_workbook(tmp_path / "ambiguous-part.xlsx", mutate=mutate)
+    pdf = make_pdf(tmp_path / "part.pdf", header_overrides={"drawing": "Part Number: AM-SYN-001"})
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(source, pdf, output)
+
+    assert outcome.blocked and outcome.transferred == 0
+    rows = _review_rows(_assert_no_candidate_writes(output))
+    assert any("WORKBOOK_METADATA_AMBIGUOUS" in row["Reason"] and "DIFFERENT-PART" in row["Reason"] for row in rows)
+
+
+def test_merged_and_stacked_metadata_uses_its_explicit_cell_reference(tmp_path):
+    def mutate(workbook, form):
+        form["A3"], form["B3"] = None, None
+        form["D3"] = "Drawing Number"
+        form.merge_cells("D3:E3")
+        form["D4"] = "=Metadata!A2"
+        form["F3"], form["F4"] = "Part Number", "PART-A"
+        workbook["Metadata"].sheet_state = "hidden"
+        workbook.active = form
+
+    source = make_workbook(tmp_path / "stacked.xlsx", mutate=mutate)
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(source, FIXTURES / "geopak.pdf", output)
+
+    assert not outcome.blocked and outcome.transferred == 1
+    assert load_workbook(output)["AS9102 Form 3"]["G17"].value == "10.0042"
+
+
+def test_unverified_numeric_char_format_cannot_authorize_raw_number(tmp_path):
+    def mutate(_, form):
+        form["C17"].number_format = "0000"
+
+    source = make_workbook(tmp_path / "formatted-char.xlsx", mutate=mutate)
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(source, FIXTURES / "geopak.pdf", output)
+
+    assert outcome.blocked and outcome.transferred == 0
+    rows = _review_rows(_assert_no_candidate_writes(output))
+    assert any("UNVERIFIED_CHAR_NO_FORMAT" in row["Reason"] for row in rows)
+
+
+def test_unverified_numeric_char_format_cannot_hide_a_duplicate_visible_key(tmp_path):
+    def mutate(_, form):
+        form["C17"].number_format = "0000"
+        form["C18"], form["F18"] = "0012", form["F17"].value
+
+    source = make_workbook(tmp_path / "duplicate-visible-char.xlsx", mutate=mutate)
+    pdf = make_pdf(tmp_path / "dim-0012.pdf", record_overrides={0: {"dim": "0012"}})
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(source, pdf, output)
+
+    assert outcome.blocked and outcome.transferred == 0
+    rows = _review_rows(_assert_no_candidate_writes(output))
+    assert any("UNVERIFIED_CHAR_NO_FORMAT" in row["Reason"] for row in rows)
+
+
+@pytest.mark.parametrize("first_identifier", ["Part Number: UNRELATED", ""], ids=["disconnected", "unidentified"])
+def test_measurement_page_needs_linked_primary_identity(tmp_path, first_identifier):
+    pdf = make_pdf(
+        tmp_path / "unlinked-pages.pdf", page_break_at=1,
+        header_overrides={"drawing": first_identifier, "revision": "", "serial": ""},
+        next_header_overrides={"drawing": "Drawing No.: AM-SYN-001"},
+    )
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(FIXTURES / "form3-candidate.xlsx", pdf, output)
+
+    assert outcome.blocked and outcome.transferred == 0
+    rows = _review_rows(_assert_no_candidate_writes(output))
+    assert any("PDF_PAGE_IDENTITY" in row["Reason"] and "page 1" in row["Reason"].lower() for row in rows)
+
+
+def test_measurement_page_can_link_via_explicit_labelled_pair_on_another_page(tmp_path):
+    pdf = make_pdf(
+        tmp_path / "linked-pages.pdf", page_break_at=1,
+        header_overrides={"drawing": "Part Number: PART-A"},
+        next_header_overrides={"drawing": "Part Number: PART-A  Drawing No.: AM-SYN-001"},
+    )
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(FIXTURES / "form3-candidate.xlsx", pdf, output)
+
+    assert not outcome.blocked and outcome.transferred == 1
+    assert load_workbook(output)["AS9102 Form 3"]["G17"].value == "10.0042"
+
+
+@pytest.mark.parametrize("table_image", [False, True], ids=["header-logo", "second-diameter-in-table"])
+def test_pdf_image_blocks_only_when_it_intersects_measurement_table(tmp_path, table_image):
+    pdf = tmp_path / "image-report.pdf"
+    canvas = Canvas(str(pdf), pagesize=(595, 842), invariant=True)
+    canvas.setFont("Helvetica", 9)
+    for y, label in ((810, "GEOPAK"), (796, "Measurement Report"),
+                     (780, "Drawing No.: AM-SYN-001  Issue No.: A  Serial No.: SYN-001"),
+                     (766, "Units: mm  Page 1 of 1")):
+        canvas.drawString(30, y, label)
+    for y, row in (
+        (740, ("Dim", "Line", "Element name", "Nominal", "Upper tol.", "Actual", "Deviation")),
+        (728, ("No.", "El.no.", "Characteristic", "", "Lower tol.", "", "Error")),
+        (688, ("12", "100", "CIRCLE_1", "10.000", "+0.010", "10.0042", "0.0042")),
+        (676, ("", "1", "Diameter", "", "-0.000", "", "")),
+    ):
+        for x, token in zip((30, 65, 100, 280, 350, 420, 490), row, strict=True):
+            canvas.drawString(x, y, token)
+    if table_image:
+        image = Image.new("RGB", (510, 26), "white")
+        draw = ImageDraw.Draw(image)
+        draw.text((0, 0), "12    200    CIRCLE_7                    10.000    +0.010    10.0089    0.0089", fill="black")
+        draw.text((0, 12), "      7      Diameter                             -0.000", fill="black")
+        canvas.drawInlineImage(image, 30, 630)
+    else:
+        image = Image.new("RGB", (36, 16), "#204960")
+        canvas.drawInlineImage(image, 520, 800)
+    canvas.save()
+    output = tmp_path / "draft.xlsx"
+    outcome = transfer(FIXTURES / "form3-candidate.xlsx", pdf, output)
+
+    assert outcome.blocked is table_image
+    if table_image:
+        assert outcome.transferred == 0
+        rows = _review_rows(_assert_no_candidate_writes(output))
+        assert any("PDF_TABLE_IMAGE_UNVERIFIED" in row["Reason"] and "page 1" in row["Reason"].lower() for row in rows)
+    else:
+        assert outcome.transferred == 1
+        assert load_workbook(output)["AS9102 Form 3"]["G17"].value == "10.0042"
 
 
 def test_complete_report_preserves_source_page_after_page_break(tmp_path):

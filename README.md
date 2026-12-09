@@ -58,11 +58,11 @@ Each draft retains text `25.0500`, numeric zero and the blank-display formula in
 ## Supported scope
 
 - Discover the unique Form 3 worksheet and column/merged anchors using numbered headings. Sheet name and coordinates are not trusted. Neither synthetic layout represents a confirmed current A&M master.
-- Match explicit Dim No. to Char No. Only validated Diameter, millimetre, nominal and tolerance pairs transfer, from Actual with printed precision retained.
+- Match explicit Dim No. to Char No. Numeric Char No. values use General or `0` display format. Only validated Diameter, millimetre, nominal and tolerance pairs transfer, from Actual with printed precision retained.
 - Duplicate readings, conflicting types/specifications, missing Actual and unsupported conventions stay blank with reasons. Report order never resolves a match.
 - Conflicting document identity or malformed/incomplete measurement content blocks all measurement writes. A verified out-of-tolerance value still transfers and is flagged.
-- Require a common explicitly labelled drawing or part identifier; never equate the two labels. Missing revision/serial warns. Real-job identity policy needs Quality confirmation.
-- Use one English, two-line, text-based GEOPAK layout with explicit units and page numbering. This is not a general PDF/OCR importer. Handwritten amendments are outside the supported input contract.
+- Require a common explicitly labelled drawing or part identifier. Read workbook labels from the discovered Form 3, following explicit simple cell references. Each PDF measurement page must share a drawing or part identifier directly or through another page. Missing revision or serial warns. Ambiguous or unverified workbook identity values block transfer. Real-job identity policy needs Quality confirmation.
+- Use one English, two-line, text-based GEOPAK layout with explicit units and page numbering. Images in the measurement table block transfer. Handwritten amendments are outside the supported input contract.
 - Preserve existing content and original ZIP parts through narrow OOXML edits. Existing output paths, signed/encrypted/macro-enabled and unsupported workbooks are rejected.
 
 ## Fixture provenance and manual checks

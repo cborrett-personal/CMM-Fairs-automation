@@ -22,6 +22,7 @@ _LINE_TOLERANCE = 2.0
 _INTEGER = re.compile(r"[0-9]+")
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
 _UNITS = re.compile(r"[A-Za-zµμ]+")
+_PRIMARY_IDS = ("drawing", "part")
 _FIELD_NAMES = {
     "Drawing No.": "drawing",
     "Drawing Number": "drawing",
@@ -42,6 +43,7 @@ class _Word:
     left: float
     right: float
     top: float
+    bottom: float
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,10 @@ class _VisualLine:
     def text(self) -> str:
         return " ".join(word.text for word in self.words)
 
+    @property
+    def bottom(self) -> float:
+        return max(word.bottom for word in self.words)
+
 
 def _visual_lines(page: Page) -> list[_VisualLine]:
     words = page.extract_words(x_tolerance=1, y_tolerance=_LINE_TOLERANCE)
@@ -61,7 +67,7 @@ def _visual_lines(page: Page) -> list[_VisualLine]:
     for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
         if not word["upright"] or word["direction"] != "ltr":
             raise ValueError("unsupported text orientation")
-        item = _Word(word["text"], word["x0"], word["x1"], word["top"])
+        item = _Word(word["text"], word["x0"], word["x1"], word["top"], word["bottom"])
         if not groups or item.top - groups[-1][0].top > _LINE_TOLERANCE:
             groups.append([])
         groups[-1].append(item)
@@ -131,6 +137,8 @@ def _read_metadata(
         issues.append(f"PDF page {page}: missing Page {page} of {total_pages} label.")
     if "units" not in metadata:
         issues.append(f"PDF page {page}: missing explicit report units.")
+    if not any(key in metadata for key in _PRIMARY_IDS):
+        issues.append(f"PDF_PAGE_IDENTITY_MISSING: PDF page {page} has no labelled drawing or part identifier.")
     return metadata
 
 
@@ -211,8 +219,34 @@ def _read_page(page: Page, count: int, issues: list[str]) -> tuple[dict[str, str
     if anchors is None:
         issues.append(f"PDF page {number}, lines {header.number}–{detail_header.number}: invalid measurement columns.")
         return metadata, []
+    # The supported table continues to the end of the page, including any
+    # visually present rows beyond the last one in the extracted text.
+    left = anchors[0] - _ALIGNMENT
+    if any(image["x1"] > left and image["x0"] < page.bbox[2]
+           and image["bottom"] > detail_header.bottom and image["top"] < page.bbox[3]
+           for image in page.images):
+        issues.append(f"PDF_TABLE_IMAGE_UNVERIFIED: PDF page {number} has image content in the measurement table.")
     gap = detail_header.top - header.top
     return metadata, _read_records(lines[header_index + 2:], anchors, number, gap, issues)
+
+
+def _validate_page_identities(identities: dict[int, set[tuple[str, str]]], issues: list[str]) -> None:
+    if not identities:
+        return
+    first_page = next(iter(identities))
+    linked = identities[first_page].copy()
+    remaining = {page: values for page, values in identities.items() if page != first_page}
+    while remaining:
+        matches = [page for page, values in remaining.items() if values & linked]
+        if not matches:
+            pages = ", ".join(f"PDF page {page}" for page in remaining)
+            issues.append(
+                f"PDF_PAGE_IDENTITY_DISCONNECTED: {pages} cannot be linked to PDF page {first_page} "
+                "through a shared drawing or part identifier."
+            )
+            return
+        for page in matches:
+            linked.update(remaining.pop(page))
 
 
 def parse_cmm(path: Path) -> ParsedReport:
@@ -227,6 +261,7 @@ def parse_cmm(path: Path) -> ParsedReport:
         return ParsedReport(path.name, digest, issues=("The PDF file is invalid or incomplete.",))
 
     metadata: dict[str, str] = {}
+    page_identities: dict[int, set[tuple[str, str]]] = {}
     records: list[Measurement] = []
     issues: list[str] = []
     try:
@@ -238,6 +273,9 @@ def parse_cmm(path: Path) -> ParsedReport:
             for page in pdf.pages:
                 page_metadata, page_records = _read_page(page, len(pdf.pages), issues)
                 records.extend(page_records)
+                primary = {(key, page_metadata[key]) for key in _PRIMARY_IDS if key in page_metadata}
+                if primary:
+                    page_identities[page.page_number] = primary
                 for key, value in page_metadata.items():
                     if key in metadata and metadata[key] != value:
                         issues.append(f"PDF page {page.page_number}: conflicting {key} {value!r}; earlier page has {metadata[key]!r}.")
@@ -252,6 +290,7 @@ def parse_cmm(path: Path) -> ParsedReport:
         # Malformed PDF internals can also fail while the library enumerates pages.
         issues.append("Could not read the PDF document.")
 
+    _validate_page_identities(page_identities, issues)
     units = metadata.pop("units", "")
     warnings = tuple(f"PDF {key} is missing." for key in ("revision", "serial") if key not in metadata)
     return ParsedReport(path.name, digest, metadata, units, tuple(records), tuple(issues), warnings)

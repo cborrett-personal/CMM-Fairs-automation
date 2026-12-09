@@ -319,11 +319,19 @@ def _is_review(sheet):
 
 
 def _metadata_label(value):
-    return _METADATA_LABELS.get(re.sub(r'^\d+', '', _normal(value)))
+    if isinstance(value, str) and not value.startswith('='):
+        return _METADATA_LABELS.get(re.sub(r'^\d+', '', _normal(value)))
+    return None
+
+
+def _plain_integer_format(package, cell):
+    style = int(cell.getAttribute('s') or 0)
+    return 0 <= style < len(package.number_formats) and package.number_formats[style] in {0, 1}
 
 
 def _identity_at(package, sheet, point):
     seen = set()
+    plain_integer = True
     while point in sheet.cells and (sheet.path, point) not in seen:
         seen.add((sheet.path, point))
         cell = sheet.cells[point]
@@ -333,57 +341,61 @@ def _identity_at(package, sheet, point):
             kind = cell.getAttribute('t')
             if kind in {'inlineStr', 's', 'str'} and isinstance(value, str) and value.strip():
                 return value.strip()
-            style = int(cell.getAttribute('s') or 0)
-            if (type(value) is int and kind in {'', 'n'} and 0 <= style < len(package.number_formats)
-                    and package.number_formats[style] in {0, 1}):
+            if (type(value) is int and kind in {'', 'n'} and plain_integer
+                    and _plain_integer_format(package, cell)):
                 return str(value)
             break
         match = _SIMPLE_REFERENCE.fullmatch(_text(formula).strip())
         if match is None or formula.getAttribute('t') not in {'', 'normal'}:
             break
+        plain_integer = plain_integer and _plain_integer_format(package, cell)
         named_sheet = (match[1] or match[2] or '').replace("''", "'")
         if named_sheet:
             sheet = package.sheets.get(named_sheet.casefold())
-            if sheet is None:
+            if sheet is None or '[' in named_sheet or ']' in named_sheet:
                 break
-        point = _coordinate(match[3].replace('$', '').upper())
+        try:
+            point = _coordinate(match[3].replace('$', '').upper())
+        except ValueError:
+            break
         # Excel references to non-anchor cells do not inherit a merged label's value.
         if sheet.bounds(point).corner != point:
             break
     return ''
 
 
-def _read_metadata(package, sheets):
-    values = defaultdict(set)
-    issues, warnings = [], []
-    for sheet in sheets:
-        for point in sorted(sheet.cells):
-            key = _metadata_label(sheet.value(point))
-            if key is None:
+def _read_metadata(package, sheet):
+    candidates = defaultdict(dict)
+    for point in sorted(sheet.cells):
+        key = _metadata_label(sheet.value(point))
+        if key is None:
+            continue
+        bounds = sheet.bounds(point)
+        if bounds.corner != point:
+            continue
+        row, col = point
+        for adjacent in ((row, bounds.end[1] + 1), (bounds.end[0] + 1, col)):
+            anchor = sheet.bounds(adjacent).corner
+            value = sheet.value(anchor)
+            if value is None or not str(value).strip() or _metadata_label(value) is not None:
                 continue
-            bounds = sheet.bounds(point)
-            if bounds.corner != point:
-                continue
-            row, col = point
-            for adjacent in ((row, bounds.end[1] + 1), (bounds.end[0] + 1, col)):
-                anchor = sheet.bounds(adjacent).corner
-                value = sheet.value(anchor)
-                if value is not None and str(value).strip() and _metadata_label(value) is None:
-                    identity = _identity_at(package, sheet, anchor)
-                    if identity:
-                        if key == 'units' and identity.casefold() in {'mm', 'millimeters', 'millimetres'}:
-                            identity = 'mm'
-                        values[key].add(identity)
-                    else:
-                        warnings.append(f'WORKBOOK_METADATA_UNVERIFIED: {key} at {sheet.name}!{_address(anchor)}')
-                    break
+            identity = _identity_at(package, sheet, anchor)
+            if key == 'units' and identity.casefold() in {'mm', 'millimeters', 'millimetres'}:
+                identity = 'mm'
+            candidates[key][f'{sheet.name}!{_address(anchor)}'] = identity
     identities = {}
-    for key, choices in values.items():
-        if len(choices) > 1:
-            issues.append(f'WORKBOOK_METADATA_CONFLICT: multiple values for {key}: {", ".join(sorted(choices))}')
+    issues = []
+    for key, choices in candidates.items():
+        unverified = [location for location, value in choices.items() if not value]
+        if unverified:
+            issues.append(f'WORKBOOK_METADATA_UNVERIFIED: {key} at {", ".join(unverified)}')
+        elif len(set(choices.values())) > 1:
+            evidence = ', '.join(f'{location} = {value!r}' for location, value in choices.items())
+            issues.append(f'WORKBOOK_METADATA_AMBIGUOUS: competing values for {key} at {evidence}')
         else:
-            identities[key] = next(iter(choices))
-    return identities, identities.pop('units', ''), issues, warnings
+            identities[key] = next(iter(choices.values()))
+    units = identities.pop('units', '')
+    return identities, units, issues
 
 
 def _find_header(sheets):
@@ -418,7 +430,7 @@ def _find_header(sheets):
     return complete[0], ''
 
 
-def _targets(sheet, header, columns):
+def _targets(package, sheet, header, columns):
     targets, issues = [], []
     seen_char_cells = set()
     header_ranges = {role: sheet.bounds((header, col)) for role, col in columns.items()}
@@ -448,7 +460,13 @@ def _targets(sheet, header, columns):
         code = raw_code.upper()
         result, tooling = (sheet.value(points[role]) for role in ('results', 'tooling'))
         issues_for_row = []
-        if type(char) not in {str, int} or not _CHAR_NO.fullmatch(code):
+        if type(char) in {int, Decimal} and (type(char) is not int or not _plain_integer_format(package, sheet.cells[char_cell])):
+            code = f'{raw_code} (display unverified)'
+            issues.append(
+                f'UNVERIFIED_CHAR_NO_FORMAT: {sheet.name}!{_address(char_cell)} '
+                'cannot be verified as an integer in General or 0 format'
+            )
+        elif type(char) not in {str, int} or not _CHAR_NO.fullmatch(code):
             code = raw_code
             issues_for_row.append('UNSUPPORTED_CHAR_NO: unable to verify the characteristic label')
         if any(ranges[role].corner[0] != ranges[role].end[0] for role in ('char', 'type', 'requirement')):
@@ -482,14 +500,14 @@ def _targets(sheet, header, columns):
 
 def _discover(package, digest):
     sheets = [sheet for sheet in package.sheets.values() if not _is_review(sheet)]
-    identities, units, issues, warnings = _read_metadata(package, sheets)
     header, heading_issue = _find_header(sheets)
     if header is None:
-        return Form3('', '', (), identities, units, tuple(issues + [heading_issue]), tuple(warnings), digest)
+        return Form3('', '', (), {}, '', (heading_issue,), (), digest)
     sheet, row, columns = header
-    targets, destination_issues = _targets(sheet, row, columns)
+    identities, units, issues = _read_metadata(package, sheet)
+    targets, destination_issues = _targets(package, sheet, row, columns)
     return Form3(sheet.name, '' if destination_issues else sheet.path, targets, identities, units,
-                 tuple(issues + destination_issues), tuple(warnings), digest)
+                 tuple(issues + destination_issues), (), digest)
 
 
 def _source_bytes(path):
