@@ -55,13 +55,15 @@ Expected results:
 
 Each draft retains text `25.0500`, numeric zero and the blank-display formula in the next three Results cells. CMM Review lists both Char 13 readings (5.0040, 5.0060; CMM Lines 110 and 120), the preserved entries and the one transferred reading with report hash, PDF page 1, CMM Line 100, visual lines 7–8 and Actual source column. Neither input file changes.
 
+Desktop, CLI and workbook summaries count unresolved Form 3 targets separately from unmatched CMM readings. A target is unresolved when it is neither transferred nor preserved as an existing result. A source reading is unmatched when it has no corresponding Form 3 target. The two Char 13 candidates belong to one unresolved target and are not counted again as unmatched. A report-only Dim 999 is reported with its value and source location even if all workbook targets are already accounted for.
+
 ## Supported scope
 
 - Discover the unique Form 3 worksheet and column/merged anchors using numbered headings. Sheet name and coordinates are not trusted. Neither synthetic layout represents a confirmed current A&M master.
-- Match explicit Dim No. to Char No. Numeric Char No. values use General or `0` display format. Only validated Diameter, millimetre, nominal and tolerance pairs transfer, from Actual with printed precision retained.
+- Match explicit Dim No. to Char No. Numeric Char No. values use General or `0` display format. PR1 withholds all measurement writes for a Char No. formula that could hide a duplicate key; it preserves and identifies that formula. This differs from a supported header identity reference or an existing Result formula. Only validated Diameter, millimetre, nominal and tolerance pairs transfer, from Actual with printed precision retained.
 - Duplicate readings, conflicting types/specifications, missing Actual and unsupported conventions stay blank with reasons. Report order never resolves a match.
 - Conflicting document identity or malformed/incomplete measurement content blocks all measurement writes. A verified out-of-tolerance value still transfers and is flagged.
-- Require a common explicitly labelled drawing or part identifier. Read workbook labels from the discovered Form 3, following explicit simple cell references. Each PDF measurement page must share a drawing or part identifier directly or through another page. Missing revision or serial warns. Ambiguous or unverified workbook identity values block transfer. Real-job identity policy needs Quality confirmation.
+- Require a common explicitly labelled drawing or part identifier. Discover labels and local value cells only above the validated Form 3 characteristic headings; body/footer labels cannot supply header identity. Header values can follow explicit simple cell references, including references to another worksheet. Each PDF measurement page must share a drawing or part identifier directly or through another page. Missing revision or serial warns. Ambiguous or unverified workbook identity values block transfer. Real-job identity policy needs Quality confirmation.
 - Use one English, two-line, text-based GEOPAK layout with explicit units and page numbering. Images in the measurement table block transfer. Handwritten amendments are outside the supported input contract.
 - Preserve existing content and original ZIP parts through narrow OOXML edits. Existing output paths, signed/encrypted/macro-enabled and unsupported workbooks are rejected.
 

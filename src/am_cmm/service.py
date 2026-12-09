@@ -18,9 +18,10 @@ class TransferOutcome:
     transferred: int
     blocked: bool
     messages: tuple[str, ...]
-    review_count: int = 0
+    review_count: int = 0  # Unresolved Form 3 targets.
     kept_existing: int = 0
     out_of_tolerance: int = 0
+    unmatched_source_count: int = 0
 
 
 def diameter_requirement(text):
@@ -87,7 +88,7 @@ def plan_transfer(form, report):
             issues.append(f"IDENTITY_CONFLICT: {key}: workbook {left!r}; PDF {right!r}")
     common = [key for key in ("drawing", "part") if form.identities.get(key) and report.identities.get(key)]
     if not common:
-        issues.append("IDENTITY_MISSING: no verified common drawing or part identifier; no filename inference")
+        issues.append("IDENTITY_MISSING: no verified common drawing or part identifier in the Form 3 header and report")
     for key in ("revision", "serial"):
         if not form.identities.get(key) or not report.identities.get(key):
             warnings.append(f"IDENTITY_MISSING_WARNING: {key}; inspector must confirm")
@@ -103,7 +104,7 @@ def plan_transfer(form, report):
         by_dim[rec.dim_no].append((index, rec))
     elements = Counter((r.element_no, r.characteristic.casefold()) for r in report.records if r.element_no)
     rows, writes, used = [], {}, set()
-    transferred = held = existing = oot = 0
+    transferred = unresolved = existing = oot = 0
     for target in form.targets:
         matches = by_dim.get(target.char_no, [])
         used.update(i for i, _ in matches)
@@ -115,6 +116,7 @@ def plan_transfer(form, report):
                                     reason="EXISTING_RESULT: unchanged, including zero and formulas"))
             continue
         if issues:
+            unresolved += 1
             for rec in candidates:
                 rows.append(_review(form, report, target=target, rec=rec, status="BLOCKED",
                                     reason="; ".join(issues)))
@@ -160,25 +162,43 @@ def plan_transfer(form, report):
                 rows.append(_review(form, report, target=target, rec=rec, status="TRANSFERRED",
                                     reason=status, value=rec.actual, evidence=evidence))
         if reason:
-            held += 1
+            unresolved += 1
             for candidate in candidates:
                 rows.append(_review(form, report, target=target, rec=candidate, status="NEEDS_REVIEW", reason=reason))
+    unmatched = []
     for index, rec in enumerate(report.records):
         if index not in used:
-            rows.append(_review(form, report, rec=rec, status="NEEDS_REVIEW",
-                                reason="NO_FORM3_DESTINATION" if rec.dim_no else "MISSING_DIM_NUMBER"))
+            detail = (
+                f"Unmatched CMM reading (Dim {rec.dim_no or 'missing'}, Actual {rec.actual or 'missing'}, "
+                f"PDF page {rec.page}, CMM line {rec.line_no})"
+            )
+            reason = (
+                "has no Form 3 destination (NO_FORM3_DESTINATION)"
+                if rec.dim_no else "has no Dim number (MISSING_DIM_NUMBER)"
+            )
+            message = f"{detail} {reason}."
+            unmatched.append(message)
+            rows.append(_review(form, report, rec=rec, status="NEEDS_REVIEW", reason=message))
     for issue in issues:
         rows.append(_review(form, report, status="BLOCKED", reason=issue))
     for warning in warnings:
         rows.append(_review(form, report, status="WARNING", reason=warning))
-    summary = f"{transferred} transferred; {held} needs review; {existing} existing retained; {oot} out of tolerance"
+    unmatched_count = len(unmatched)
+    target_label = "target" if unresolved == 1 else "targets"
+    reading_label = "reading" if unmatched_count == 1 else "readings"
+    summary = (
+        f"{transferred} transferred; {unresolved} unresolved Form 3 {target_label}; "
+        f"{unmatched_count} unmatched CMM {reading_label}; "
+        f"{existing} existing retained; {oot} out of tolerance"
+    )
     metadata = {
         "report": report.source, "report_sha256": report.sha256, "workbook_sha256": form.sha256,
         "rule": RULE, "identity": "BLOCKED" if issues else "MATCHED (see warnings)",
         "status": "BLOCKED" if issues else "DRAFT", "summary": summary,
-        "transferred": str(transferred), "held": str(held), "existing": str(existing), "oot": str(oot),
+        "transferred": str(transferred), "held": str(unresolved), "existing": str(existing), "oot": str(oot),
+        "unmatched_sources": str(unmatched_count),
     }
-    return DraftPlan(form.sheet_path, form.sheet_name, writes, tuple(rows), metadata, tuple(issues + warnings))
+    return DraftPlan(form.sheet_path, form.sheet_name, writes, tuple(rows), metadata, tuple(unmatched + issues + warnings))
 
 
 def transfer(form3_path, pdf_path, output_path):
@@ -199,6 +219,13 @@ def transfer(form3_path, pdf_path, output_path):
     if sha256(pdf_path.read_bytes()).hexdigest() != report.sha256:
         raise ValueError("PDF changed during transfer; no draft was published")
     path = write_draft(form3_path, plan, output_path)
-    return TransferOutcome(path, int(plan.metadata["transferred"]), plan.metadata["status"] == "BLOCKED",
-                           (plan.metadata["summary"],) + plan.messages, int(plan.metadata["held"]),
-                           int(plan.metadata["existing"]), int(plan.metadata["oot"]))
+    return TransferOutcome(
+        output_path=path,
+        transferred=int(plan.metadata["transferred"]),
+        blocked=plan.metadata["status"] == "BLOCKED",
+        messages=(plan.metadata["summary"],) + plan.messages,
+        review_count=int(plan.metadata["held"]),
+        kept_existing=int(plan.metadata["existing"]),
+        out_of_tolerance=int(plan.metadata["oot"]),
+        unmatched_source_count=int(plan.metadata["unmatched_sources"]),
+    )

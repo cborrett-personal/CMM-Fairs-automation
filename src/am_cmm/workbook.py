@@ -364,18 +364,25 @@ def _identity_at(package, sheet, point):
     return ''
 
 
-def _read_metadata(package, sheet):
+def _read_metadata(package, sheet, header):
     candidates = defaultdict(dict)
     for point in sorted(sheet.cells):
+        row, col = point
+        if row >= header:
+            break
         key = _metadata_label(sheet.value(point))
         if key is None:
             continue
         bounds = sheet.bounds(point)
-        if bounds.corner != point:
+        if bounds.corner != point or bounds.end[0] >= header:
             continue
-        row, col = point
         for adjacent in ((row, bounds.end[1] + 1), (bounds.end[0] + 1, col)):
-            anchor = sheet.bounds(adjacent).corner
+            if adjacent[0] >= header:
+                continue
+            value_bounds = sheet.bounds(adjacent)
+            if value_bounds.end[0] >= header:
+                continue
+            anchor = value_bounds.corner
             value = sheet.value(anchor)
             if value is None or not str(value).strip() or _metadata_label(value) is not None:
                 continue
@@ -433,6 +440,13 @@ def _find_header(sheets):
 def _targets(package, sheet, header, columns):
     targets, issues = [], []
     seen_char_cells = set()
+    char_column = columns['char']
+    formula_char_cells = set()
+    # A formula range may supply a Char No. even if its cell has no stored value.
+    for area in sheet.formula_ranges:
+        point = max(header + 1, area.corner[0]), char_column
+        if area.covers(point):
+            formula_char_cells.add(point)
     header_ranges = {role: sheet.bounds((header, col)) for role, col in columns.items()}
     header_cells = {bounds.corner for bounds in header_ranges.values()}
     for point in sheet.cells:
@@ -452,7 +466,12 @@ def _targets(package, sheet, header, columns):
         char_cell = points['char']
         if char_cell in header_cells or char_cell in seen_char_cells:
             continue
-        char = sheet.value(char_cell)
+        has_formula = _first(sheet.cells.get(char_cell), 'f') is not None
+        if has_formula or any(area.covers(char_cell) for area in sheet.formula_ranges):
+            formula_char_cells.add(char_cell)
+            char = sheet.value(char_cell) if has_formula else '(formula-controlled)'
+        else:
+            char = sheet.value(char_cell)
         if char is None or not str(char).strip():
             continue
         seen_char_cells.add(char_cell)
@@ -482,6 +501,11 @@ def _targets(package, sheet, header, columns):
             _address(points['results']), _address(points['tooling']), result, result is not None,
             '' if tooling is None else str(tooling), tooling is not None, ' | '.join(issues_for_row),
         ))
+    for point in sorted(formula_char_cells):
+        issues.append(
+            f'UNVERIFIED_CHAR_NO_FORMULA: {sheet.name}!{_address(point)} '
+            'has a formula-based Char No. that could conceal a duplicate key'
+        )
     for key, values in (
         ('DUPLICATE_CHAR_NO', (target.char_no for target in targets if _CHAR_NO.fullmatch(target.char_no))),
         ('SHARED_RESULTS_DESTINATION', (target.results_cell for target in targets)),
@@ -504,7 +528,7 @@ def _discover(package, digest):
     if header is None:
         return Form3('', '', (), {}, '', (heading_issue,), (), digest)
     sheet, row, columns = header
-    identities, units, issues = _read_metadata(package, sheet)
+    identities, units, issues = _read_metadata(package, sheet, row)
     targets, destination_issues = _targets(package, sheet, row, columns)
     return Form3(sheet.name, '' if destination_issues else sheet.path, targets, identities, units,
                  tuple(issues + destination_issues), (), digest)

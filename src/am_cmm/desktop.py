@@ -29,6 +29,14 @@ def open_file(path):
         subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
 
 
+def _format_outcome(outcome):
+    lead = "Review-only draft: zero measurement writes." if outcome.blocked else "Draft ready."
+    return "\n".join((
+        lead, *outcome.messages, "", f"Saved: {outcome.output_path}",
+        "A&M review and sign-off required. See CMM Review.",
+    ))
+
+
 def run():
     # Deferred import keeps the CLI usable on headless Python installations.
     import tkinter as tk
@@ -104,8 +112,7 @@ def run():
             return
         state["output"] = outcome.output_path
         open_button.configure(state="normal")
-        lead = "Review-only draft: zero measurement writes.\n" if outcome.blocked else "Draft ready.\n"
-        show(lead + "\n".join(outcome.messages) + f"\n\nSaved: {outcome.output_path}\nA&M review and sign-off required. See CMM Review.")
+        show(_format_outcome(outcome))
 
     def open_draft():
         try:
