@@ -47,6 +47,9 @@ def open_file(path):
 
 def _format_outcome(outcome):
     lead = "Review-only draft: zero measurement writes." if outcome.blocked else "Draft ready."
+    coverage = getattr(outcome, 'coverage', {})
+    if not outcome.blocked and coverage:
+        lead = f"Draft ready — transfer coverage {coverage['status']}."
     if getattr(outcome, 'test_only', False):
         lead = "TEST ONLY — " + lead + " Quality confirmation pending; not for production or sign-off."
     return "\n".join((

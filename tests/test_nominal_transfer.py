@@ -403,7 +403,7 @@ def test_nominal_repeat_report_component_or_annotation_withholds_both_saved_cell
     assert outcome.transferred == outcome.tolerance_review_count == 0
     with closing(load_workbook(outcome.output_path)) as book:
         assert book["AS9102 Form 3"]["G22"].value is book["AS9102 Form 3"]["J22"].value is None
-        evidence = _evidence(book, "45")
+        evidence, = [row for row in _review_rows(book) if str(row["Char No."]) == "45" and row["Source kind"] == "Machine record"]
         assert evidence["Status"] == "NEEDS_REVIEW"
         reason = "MULTI_COMPONENT_UNSUPPORTED" if component else "ANNOTATED_CHARACTERISTIC_REVIEW"
         assert reason in evidence["Reason"]

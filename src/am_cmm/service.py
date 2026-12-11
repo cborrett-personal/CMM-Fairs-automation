@@ -1,13 +1,23 @@
 """Deterministic scalar measurement policy and shared transfer entry point."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from pathlib import Path
 import re
 
-RULE = "scalar-reporting-mm-v6"
+from .annotations import inventory_annotations, supports_printed_value
+
+RULE = "scalar-reporting-mm-v7"
+_ANNOTATION_COLLISION = (
+    "ANNOTATION_SOURCE_COLLISION: ANNOTATED_CHARACTERISTIC_REVIEW: "
+    "both a machine reading and balloon text refer to this characteristic"
+)
+_AMBIGUOUS_DIM = "AMBIGUOUS_DIM_NUMBER: multiple readings without unique instance identity"
+_OWNERSHIP_CONFLICT = "SOURCE_OWNERSHIP_CONFLICT: one source record is associated with competing Form 3 destinations"
+_EXISTING = "EXISTING_RESULT: unchanged, including zero and formulas"
+_NOTE_ONLY = "NOTE_WITHOUT_ASSOCIATED_SOURCE: excluded from measurement coverage"
 _NUMBER = r"\d+(?:\.\d+)?"
 _DISTANCE_NUMBER = r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
 _DISTANCE_DECIMAL = re.compile(rf"[+-]?{_DISTANCE_NUMBER}\Z")
@@ -28,6 +38,7 @@ class TransferOutcome:
     test_only: bool = False
     validation_review_count: int = 0
     instance_mapping_review_count: int = 0
+    coverage: dict[str, int | str] = field(default_factory=dict)
 
 
 def diameter_requirement(text):
@@ -121,8 +132,8 @@ def _decimal(token):
         return None
 
 
-def _destination(form, target):
-    return "'" + form.sheet_name.replace("'", "''") + "'!" + target.results_cell
+def _destination(form, address):
+    return "'" + form.sheet_name.replace("'", "''") + "'!" + address
 
 
 def _review(form, report, *, target=None, rec=None, rec_index=None, status, reason="", value="", evidence="",
@@ -131,7 +142,7 @@ def _review(form, report, *, target=None, rec=None, rec_index=None, status, reas
     return {
         "Status": status,
         "Char No.": target.char_no if target else (rec.dim_no if rec else ""),
-        "Destination": _destination(form, target) if target else "",
+        "Destination": _destination(form, target.results_cell) if target else "",
         "Value written": value,
         "Reason": reason,
         "Report": report.source,
@@ -157,7 +168,22 @@ def _review(form, report, *, target=None, rec=None, rec_index=None, status, reas
         "Detail Actual": rec.detail_actual if rec else "",
         "FAIR requirement": target.requirement if target else "",
         "Candidate targets": candidate_targets,
+        "Source kind": "Machine record" if rec else "",
+        "Tooling destination": _destination(form, target.tooling_cell) if target else "",
     }
+
+
+def _annotation_review(form, report, annotation, index, **fields):
+    row = _review(form, report, source_column="Balloon text", source_value=annotation.text, **fields)
+    row.update({
+        "Char No.": row["Char No."] or annotation.balloon_label,
+        "PDF page": annotation.page,
+        "Visual lines": f"{annotation.visual_lines[0]}–{annotation.visual_lines[-1]}",
+        "Source kind": "Balloon text",
+        "Source annotation": index,
+        "Balloon label": annotation.balloon_label,
+    })
+    return row
 
 
 @dataclass(frozen=True)
@@ -349,22 +375,105 @@ def plan_transfer(form, report, *, quality_decision=None):
         group_refs[report.records[index].dim_no].append(index + 1)
     elements = Counter((r.dim_no, r.element_no, _normalized_characteristic(r.characteristic))
                        for r in report.records if r.element_no)
-    rows, writes, used = [], {}, set()
-    annotated_keys = set()
-    for annotation in getattr(report, "annotations", ()):
-        label = re.fullmatch(r"#?BUB_([0-9]+[A-Za-z]?)", annotation.balloon_label)
-        if label and annotation.text.strip() != annotation.balloon_label:
-            annotated_keys.add(label[1].upper())
+    annotations = getattr(report, "annotations", ())
+    annotation_inventory = inventory_annotations(annotations)
+    target_key_counts = Counter(target.char_no for target in form.targets)
+    rows, writes = [], {}
+    copied_records, retained_records = set(), set()
+    copied_annotations, retained_annotations, associated_annotations, grouped_annotations = set(), set(), set(), set()
+    note_rows = existing_notes = 0
+    document_evidence = ("; document identity and units checked under TEST_ONLY_ASSUMPTIONS" if policy_test_only
+                         else "; document identity and units verified")
     transferred = unresolved = existing = oot = verified_held = tolerance_review = validation_review = 0
     for target_index, target in enumerate(form.targets):
         matches = associations[target_index]
-        used.update(i for i, _ in matches)
+        suffix = re.fullmatch(r"([0-9]+)[A-Za-z]", target.char_no)
+        base = suffix[1] if suffix else target.char_no
+        text_matches = annotation_inventory.by_characteristic.get(base, ())
+        if text_matches:
+            associated_annotations.update(text_matches)
+            payload_index = text_matches[0] if len(text_matches) == 1 else None
+            token = annotation_inventory.payloads[payload_index].text if payload_index is not None else ""
+            balloon = f"#BUB_{base}"
+            reasons = []
+            if by_dim.get(base):
+                reasons.append(_ANNOTATION_COLLISION)
+            candidate_targets = ""
+            if suffix:
+                grouped_annotations.update(text_matches)
+                candidate_targets = ", ".join(dict.fromkeys(suffix_candidates[base]))
+                reasons.append(f"ANNOTATION_INSTANCE_MAPPING_UNVERIFIED: balloon {balloon} "
+                               f"identifies a possible Form 3 family ({candidate_targets})")
+            elif target_key_counts[target.char_no] != 1:
+                reasons.append("ANNOTATION_TARGET_AMBIGUOUS: multiple Form 3 rows have this exact Char No.")
+            if annotation_inventory.labels[balloon] != 1 or payload_index is None:
+                reasons.append("ANNOTATION_SOURCE_AMBIGUOUS: require one occurrence of the exact label and one payload")
+            if target.results_present:
+                existing += 1
+                if not reasons:
+                    retained_annotations.add(payload_index)
+                status = "KEPT_EXISTING"
+                reason = _EXISTING
+                evidence, value = "", ""
+            else:
+                if target.issue:
+                    reasons.append(f"ANNOTATION_TARGET_ISSUE: {target.issue}")
+                if payload_index is not None and not supports_printed_value(target.type_label, token):
+                    reasons.append("ANNOTATION_VALUE_UNSUPPORTED: printed text is incompatible with the explicit characteristic type")
+                if reasons or issues:
+                    unresolved += 1
+                    status = "BLOCKED" if issues else "NEEDS_REVIEW"
+                    reason = "ANNOTATION_REPORTED_VALUE: document authorization pending" if not reasons else ""
+                    evidence, value = "", ""
+                else:
+                    status = "TRANSFERRED_REVIEW_REQUIRED"
+                    reason = "ANNOTATION_REPORTED_VALUE; REQUIREMENT_VALIDATION_PENDING"
+                    evidence = ("ANNOTATION_REPORTED_VALUE: exact balloon and Char No.; REQUIREMENT_VALIDATION_PENDING; "
+                                "nominal, tolerances, annotation units and conformity pending independent review")
+                    evidence += ("; existing Tooling preserved" if target.tooling_present
+                                 else "; TOOLING_NOT_VERIFIED: blank Tooling preserved")
+                    evidence += "; document identity and dimensional-unit policy checked"
+                    if test_only:
+                        evidence += "; TEST_ONLY: Quality confirmation pending"
+                    value = token
+                    writes[target.results_cell] = value
+                    copied_annotations.add(payload_index)
+                    transferred += 1
+                    validation_review += 1
+            reason = "; ".join(([reason] if reason else []) + reasons + ([] if target.results_present else issues))
+            for index in text_matches:
+                rows.append(_annotation_review(
+                    form, report, annotation_inventory.payloads[index], index, target=target,
+                    status=status, reason=reason, evidence=evidence, value=value,
+                    candidate_targets=candidate_targets,
+                ))
+            for rec_index, rec in matches:
+                rows.append(_review(form, report, target=target, rec=rec, rec_index=rec_index,
+                                    status=status, reason=reason, candidate_targets=candidate_targets))
+            continue
+        note_only = (_normalized_characteristic(target.type_label) == "note" and not target.issue and not matches
+                     and not (suffix and suffix[1] in group_refs))
+        if note_only:
+            note_rows += 1
+            existing += int(target.results_present)
+            existing_notes += int(target.results_present)
+            reason = f"{_NOTE_ONLY}; {_EXISTING}" if target.results_present else _NOTE_ONLY
+            rows.append(_review(form, report, target=target, status="NOTE", reason=reason))
+            continue
         candidates = matches or [(None, None)]
         if target.results_present:
             existing += 1
             for rec_index, rec in candidates:
+                reason = _EXISTING
+                if rec_index is not None:
+                    if len(claims[rec_index]) > 1:
+                        reason += "; " + _OWNERSHIP_CONFLICT
+                    elif len(matches) > 1:
+                        reason += "; " + _AMBIGUOUS_DIM
+                    else:
+                        retained_records.add(rec_index)
                 rows.append(_review(form, report, target=target, rec=rec, rec_index=rec_index, status="KEPT_EXISTING",
-                                    reason="EXISTING_RESULT: unchanged, including zero and formulas"))
+                                    reason=reason))
             continue
         reason = ""
         rec_index, rec = candidates[0]
@@ -378,13 +487,12 @@ def plan_transfer(form, report, *, quality_decision=None):
                 elif (target_kind, "Deviation") in quality_decision.historical_metric_columns:
                     kind, historical = target_kind, True
         geometry = kind in {"parallelism", "perpendicularity", "position", "concentricity"}
-        suffix = re.fullmatch(r"([0-9]+)[A-Za-z]", target.char_no)
         if target.issue:
             reason = target.issue
         elif target_index in ownership_collisions:
-            reason = "SOURCE_OWNERSHIP_CONFLICT: one source record is associated with competing Form 3 destinations"
+            reason = _OWNERSHIP_CONFLICT
         elif len(matches) > 1:
-            reason = "AMBIGUOUS_DIM_NUMBER: multiple readings without unique instance identity"
+            reason = _AMBIGUOUS_DIM
         elif not matches:
             if suffix and suffix[1] in group_refs:
                 refs = ", ".join(str(index) for index in group_refs[suffix[1]])
@@ -392,8 +500,6 @@ def plan_transfer(form, report, *, quality_decision=None):
                           f"(source records {refs}); no individually verified source for {target.char_no}")
             else:
                 reason = "NO_CMM_RECORD: no source record with this Char No."
-        elif target.char_no.upper() in annotated_keys or (suffix and suffix[1] in annotated_keys):
-            reason = "ANNOTATED_CHARACTERISTIC_REVIEW: a balloon-labelled typed reading or note also refers to this characteristic"
         elif elements[(rec.dim_no, rec.element_no, _normalized_characteristic(rec.characteristic))] > 1:
             reason = "REPEATED_ELEMENT: independent instance identity is unverified"
         elif not kind:
@@ -426,11 +532,11 @@ def plan_transfer(form, report, *, quality_decision=None):
                     writes[target.results_cell] = candidate.value
                     if not target.tooling_present:
                         writes[target.tooling_cell] = "CMM"
+                    copied_records.add(rec_index)
                     transferred += 1
                     tolerance_review += int(candidate.tolerance_pending)
                     validation_review += int(candidate.validation_pending)
                     oot += int(candidate.out)
-                    document_evidence = "; document identity and units checked under TEST_ONLY_ASSUMPTIONS" if policy_test_only else "; document identity and units verified"
                     rows.append(_review(form, report, target=target, rec=rec, rec_index=rec_index,
                                         status="TRANSFERRED_REVIEW_REQUIRED" if candidate.validation_pending else "TRANSFERRED",
                                         reason=status, value=candidate.value, evidence=evidence + document_evidence,
@@ -444,12 +550,14 @@ def plan_transfer(form, report, *, quality_decision=None):
                                     source_column=candidate.source_column if candidate is not None else None))
     unmatched = []
     for index, rec in enumerate(report.records):
-        if index not in used:
+        if index not in claims:
             if index in group_sources:
                 targets = ", ".join(group_sources[index])
+                collision = (_ANNOTATION_COLLISION + "; "
+                             if rec.dim_no in annotation_inventory.by_characteristic else "")
                 rows.append(_review(
                     form, report, rec=rec, rec_index=index, status="INSTANCE_MAPPING_UNVERIFIED",
-                    reason=(f"INSTANCE_MAPPING_UNVERIFIED: parent Dim {rec.dim_no} is associated with possible "
+                    reason=(f"{collision}INSTANCE_MAPPING_UNVERIFIED: parent Dim {rec.dim_no} is associated with possible "
                             f"Form 3 family {targets}; source record {index + 1}; no individual instance assignment"),
                     candidate_targets=targets,
                 ))
@@ -465,21 +573,43 @@ def plan_transfer(form, report, *, quality_decision=None):
             message = f"{detail} {reason}."
             unmatched.append(message)
             rows.append(_review(form, report, rec=rec, rec_index=index, status="NEEDS_REVIEW", reason=message))
-    annotations = getattr(report, "annotations", ())
-    for annotation in annotations:
-        rows.append({
-            "Status": "ANNOTATION", "Char No.": annotation.balloon_label,
-            "Report": report.source, "PDF page": annotation.page,
-            "Visual lines": f"{annotation.visual_lines[0]}–{annotation.visual_lines[-1]}",
-            "Source value": annotation.text, "Reason": annotation.reason,
-            "Source column": "Annotation (not a machine Actual)", "Rule": RULE,
-            "Report SHA256": report.sha256,
-        })
+    orphan_annotations = annotation_inventory.payloads.keys() - associated_annotations
+    for index, annotation in enumerate(annotations, 1):
+        if index in orphan_annotations:
+            rows.append(_annotation_review(
+                form, report, annotation, index, status="NEEDS_REVIEW",
+                reason="ANNOTATION_ORPHAN: no Form 3 destination for this balloon text",
+            ))
+        rows.append(_annotation_review(form, report, annotation, index, status="ANNOTATION",
+                                       reason=annotation.reason))
     for issue in issues:
         rows.append(_review(form, report, status="BLOCKED", reason=issue))
     for warning in warnings:
         rows.append(_review(form, report, status="WARNING", reason=warning))
     unmatched_count = len(unmatched)
+    instance_mapping_count = len(group_sources) + len(grouped_annotations - copied_annotations - retained_annotations)
+    source_total = len(report.records) + len(annotation_inventory.payloads)
+    source_copied = len(copied_records) + len(copied_annotations)
+    source_retained = len(retained_records) + len(retained_annotations)
+    source_orphans = unmatched_count + len(orphan_annotations)
+    target_total = len(form.targets) - note_rows
+    target_existing = existing - existing_notes
+    target_blank = target_total - transferred - target_existing
+    coverage = {
+        "status": "COMPLETE" if source_copied == source_total and transferred == target_total and not issues else "INCOMPLETE",
+        "machine_records": len(report.records),
+        "annotation_payloads": len(annotation_inventory.payloads),
+        "source_total": source_total,
+        "source_copied": source_copied,
+        "source_retained_unverified": source_retained,
+        "source_held": source_total - source_copied - source_retained - source_orphans,
+        "source_orphans": source_orphans,
+        "target_total": target_total,
+        "target_written": transferred,
+        "target_existing": target_existing,
+        "target_blank": target_blank,
+        "note_rows": note_rows,
+    }
     target_label = "target" if unresolved == 1 else "targets"
     reading_label = "reading" if unmatched_count == 1 else "readings"
     summary = (
@@ -493,10 +623,18 @@ def plan_transfer(form, report, *, quality_decision=None):
         summary += f"; {tolerance_review} transferred with tolerance unverified"
     if validation_review:
         summary += f"; {validation_review} transferred requiring validation review"
-    if group_sources:
-        summary += f"; {len(group_sources)} source readings associated with a family but instance mapping unverified"
+    if instance_mapping_count:
+        summary += f"; {instance_mapping_count} source readings associated with a family but instance mapping unverified"
     if test_only:
         summary = "TEST ONLY — Quality confirmation pending; " + summary
+    summary += (
+        f" | Coverage {coverage['status']} — {source_total} source items "
+        f"({coverage['machine_records']} machine records, {coverage['annotation_payloads']} balloon text payloads), "
+        f"{source_copied} copied this run, {source_retained} retained unverified, "
+        f"{coverage['source_held']} held, {source_orphans} orphans. "
+        f"{target_total} measurement targets, {transferred} newly written, "
+        f"{target_existing} existing populated, {target_blank} blank/unresolved. {note_rows} excluded note rows."
+    )
     metadata = {
         "report": report.source, "report_sha256": report.sha256, "workbook_sha256": form.sha256,
         "rule": RULE, "identity": "BLOCKED" if issues else ("TEST_ONLY_ASSUMPTIONS" if policy_test_only else "MATCHED (see warnings)"),
@@ -505,9 +643,10 @@ def plan_transfer(form, report, *, quality_decision=None):
         "unmatched_sources": str(unmatched_count), "verified_held": str(verified_held),
         "tolerance_review": str(tolerance_review),
         "test_only": str(test_only).lower(), "validation_review": str(validation_review),
-        "instance_mapping_review": str(len(group_sources)),
+        "instance_mapping_review": str(instance_mapping_count),
+        **{f"coverage_{key}": str(value) for key, value in coverage.items()},
     }
-    notes = [f"{len(annotations)} report annotations retained in CMM Review; none written as machine Actual values"] if annotations else []
+    notes = [f"{len(annotations)} raw report annotations are traceable in CMM Review."] if annotations else []
     return DraftPlan(form.sheet_path, form.sheet_name, writes, tuple(rows), metadata, tuple(unmatched + issues + warnings + notes))
 
 
@@ -543,4 +682,6 @@ def transfer(form3_path, pdf_path, output_path, *, quality_decision=None):
         test_only=plan.metadata["test_only"] == "true",
         validation_review_count=int(plan.metadata["validation_review"]),
         instance_mapping_review_count=int(plan.metadata["instance_mapping_review"]),
+        coverage={key.removeprefix("coverage_"): value if key == "coverage_status" else int(value)
+                  for key, value in plan.metadata.items() if key.startswith("coverage_")},
     )
