@@ -86,12 +86,14 @@ def test_suffix_requires_complete_name_and_exact_printed_numeric_base(tmp_path, 
     outcome = _run_ownership(tmp_path, records={0: fields})
     assert not outcome.blocked, outcome.messages
     assert outcome.transferred == 1
-    assert outcome.unmatched_source_count == 2
+    family_associated = "element_name" in fields
+    assert outcome.unmatched_source_count == (1 if family_associated else 2)
+    assert outcome.instance_mapping_review_count == (1 if family_associated else 0)
     with closing(load_workbook(outcome.output_path)) as book:
         assert book["AS9102 Form 3"]["G17"].value is book["AS9102 Form 3"]["J17"].value is None
         assert book["AS9102 Form 3"]["G18"].value == "10.0060"
         row, = _rows(book, "7A")
-        assert "NO_CMM_RECORD" in row["Reason"]
+        assert ("INSTANCE_MAPPING_UNVERIFIED" if family_associated else "NO_CMM_RECORD") in row["Reason"]
 
 
 @pytest.mark.parametrize("requirement,reason", [
@@ -220,12 +222,13 @@ def test_full_diameter_accepts_parser_supported_leading_dot_tokens_without_sign_
         assert row["Reason"] == "WITHIN_LIMITS"
 
 
-def test_unmatched_parent_dim_names_unverified_suffix_candidates_without_association(tmp_path):
+def test_parent_dim_has_group_association_without_individual_suffix_assignment(tmp_path):
     outcome = _run_ownership(tmp_path, records={0: {"element_name": "SYN_NO_INSTANCE"},
                                                1: {"element_name": "SYN_NO_INSTANCE"}})
-    assert outcome.transferred == 0 and outcome.unmatched_source_count == 3
+    assert outcome.transferred == 0 and outcome.unmatched_source_count == 1
+    assert outcome.instance_mapping_review_count == 2
     with closing(load_workbook(outcome.output_path)) as book:
-        rows = [row for row in _rows(book, "7") if "MISSING_INSTANCE_IDENTITY" in row["Reason"]]
+        rows = [row for row in _rows(book, "7") if "INSTANCE_MAPPING_UNVERIFIED" in row["Reason"]]
         assert len(rows) == 2
         assert all("7A" in row["Reason"] and "7B" in row["Reason"] and "UNVERIFIED" in row["Reason"]
                    and not row["Destination"] for row in rows)

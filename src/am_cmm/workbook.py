@@ -67,11 +67,14 @@ _LINKED_HEADERS = {
     ),
 }
 _REVIEW_TITLE = 'DRAFT — A&M review required'
+_TEST_REVIEW_TITLE = 'TEST ONLY — Quality confirmation pending — not for production or sign-off'
 _REVIEW_HEADERS = (
     'Status', 'Char No.', 'Destination', 'Value written', 'Reason', 'Report', 'PDF page',
     'CMM line', 'Visual lines', 'Source column', 'Source value', 'Element No.',
     'Validation', 'Rule', 'Report SHA256', 'Existing value',
     'Source record', 'CMM Dim No.', 'Element name',
+    'Source Actual', 'Source Deviation', 'Source Error', 'Axis', 'Detail axis', 'Detail nominal', 'Detail Actual',
+    'FAIR requirement', 'Candidate targets',
 )
 
 
@@ -100,6 +103,7 @@ class Form3:
     issues: tuple[str, ...]
     warnings: tuple[str, ...]
     sha256: str
+    test_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -391,7 +395,7 @@ class _Package:
 
 def _is_review(sheet):
     return (re.fullmatch(r'cmm review(?: [1-9][0-9]*)?', sheet.name.casefold()) is not None
-            and sheet.value((1, 1)) == _REVIEW_TITLE and sheet.value((8, 1)) == _REVIEW_HEADERS[0])
+            and sheet.value((1, 1)) in (_REVIEW_TITLE, _TEST_REVIEW_TITLE) and sheet.value((8, 1)) == _REVIEW_HEADERS[0])
 
 
 def _metadata_label(value):
@@ -649,22 +653,28 @@ def _numeric_requirement(package, sheet, point):
 
 
 def _requirement(package, sheet, point, type_label):
-    numeric = _numeric_requirement(package, sheet, point)
-    if numeric is not None:
-        return numeric
+    cell = sheet.cells.get(point)
+    style = int(cell.getAttribute('s') or 0) if cell is not None else 0
+    font = package.style_fonts[style] if 0 <= style < len(package.style_fonts) else ''
     value = sheet.value(point)
     text = '' if value is None else str(value)
+    origin = (f'FAIR_REQUIREMENT_SOURCE: {sheet.name}!{_address(point)}; '
+              f'style {style}; font {font or "unverified"!r}; raw {text!r}')
+    numeric = _numeric_requirement(package, sheet, point)
+    if numeric is not None:
+        normalized, evidence, issue = numeric
+        return normalized, '; '.join(item for item in (evidence, origin) if item), issue
     if type_label.strip().casefold() != 'diameter' or not text.lstrip().startswith('¡'):
-        return text, '', ''
+        return text, origin, ''
     cell = sheet.cells[point]
     style = int(cell.getAttribute('s') or 0)
     if not 0 <= style < len(package.style_fonts) or package.style_fonts[style].casefold() != 'ims':
-        return text, '', ''
+        return text, origin, ''
     kind = cell.getAttribute('t')
     if ((kind == 's' and int(_text(_first(cell, 'v'))) in package.rich_strings)
             or (kind == 'inlineStr' and _first(_first(cell, 'is'), 'r') is not None)):
-        return text, '', ''
-    evidence = f'{sheet.name}!{_address(point)} uses the IMS diameter glyph {text!r}'
+        return text, origin, ''
+    evidence = f'{sheet.name}!{_address(point)} uses the IMS diameter glyph {text!r}; {origin}'
     return text.replace('¡', 'Ø', 1), evidence, ''
 
 
@@ -818,10 +828,12 @@ def _targets(package, sheet, header, columns):
 
 
 def _discover(package, digest):
+    test_only = any(_is_review(sheet) and sheet.value((1, 1)) == _TEST_REVIEW_TITLE
+                    for sheet in package.sheets.values())
     sheets = [sheet for sheet in package.sheets.values() if not _is_review(sheet)]
     header, heading_issue = _find_header(sheets)
     if header is None:
-        return Form3('', '', (), {}, '', (heading_issue,), (), digest)
+        return Form3('', '', (), {}, '', (heading_issue,), (), digest, test_only)
     sheet, row, columns = header
     for column in columns.values():
         point = sheet.bounds((row, column)).corner
@@ -833,11 +845,11 @@ def _discover(package, digest):
                 or _conditional_display_issue(package, sheet, point)):
             issue = (f'UNVERIFIED_FORM3_HEADINGS: {sheet.name}!{_address(point)} '
                      'display/formula provenance cannot establish one verified destination layout')
-            return Form3(sheet.name, '', (), {}, '', (issue,), (), digest)
+            return Form3(sheet.name, '', (), {}, '', (issue,), (), digest, test_only)
     identities, units, issues = _read_metadata(package, sheet, row)
     targets, destination_issues = _targets(package, sheet, row, columns)
     return Form3(sheet.name, '' if destination_issues else sheet.path, targets, identities, units,
-                 tuple(issues + destination_issues), (), digest)
+                 tuple(issues + destination_issues), (), digest, test_only)
 
 
 def _source_bytes(path):
@@ -921,7 +933,8 @@ def _review_xml(plan, source_name):
     worksheet = doc.documentElement
     worksheet.setAttributeNS(_XMLNS, 'xmlns', _MAIN)
     cols = _add(worksheet, 'cols')
-    for index, width in enumerate((24, 12, 32, 18, 60, 30, 12, 12, 14, 14, 18, 14, 52, 18, 28, 20, 12, 14, 24), 1):
+    for index, width in enumerate((24, 12, 32, 18, 60, 30, 12, 12, 14, 14, 18, 14, 52, 18, 28, 20, 12, 14, 24,
+                                   18, 18, 18, 12, 12, 18, 18, 48, 36), 1):
         col = _add(cols, 'col')
         col.setAttribute('min', str(index))
         col.setAttribute('max', str(index))
@@ -930,13 +943,14 @@ def _review_xml(plan, source_name):
     data = _add(worksheet, 'sheetData')
     metadata = plan.metadata
     source_rows = [
-        (_REVIEW_TITLE,),
+        (_TEST_REVIEW_TITLE if metadata.get('test_only') == 'true' else _REVIEW_TITLE,),
         (f'Source PDF — {metadata.get("report", "")} | SHA-256 {metadata.get("report_sha256", "")}',),
         (f'Source workbook — {source_name} | SHA-256 {metadata.get("workbook_sha256", "")}',),
         (f'Rule — {metadata.get("rule", "")}',),
         (f'Identity — {metadata.get("identity", "")}',),
         (f'{metadata.get("status", "DRAFT")} — {metadata.get("summary", "")}',),
-        (), _REVIEW_HEADERS,
+        (('TEST ONLY — input-bound assumptions; A&M Quality confirmation is PENDING.',)
+         if metadata.get('test_only') == 'true' else ()), _REVIEW_HEADERS,
     ]
     audit = list(plan.review_rows)
     existing_messages = {str(entry.get('Reason', '')) for entry in audit}

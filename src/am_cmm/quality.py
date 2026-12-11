@@ -1,4 +1,4 @@
-"""Explicit, fingerprint-bound records of decisions made by A&M Quality."""
+"""Input-bound Quality decisions or explicitly labelled TEST ONLY assumptions."""
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -11,6 +11,11 @@ class QualityDecision:
     reference: str
     dimensional_units: str | None = None
     serial_pair: tuple[str, str] | None = None
+    purpose: str = "quality"
+    distance_reporting: str = "preserve"
+    form_result_fallbacks: tuple[str, ...] = ()
+    historical_metric_columns: tuple[tuple[str, str], ...] = ()
+    reference_nominals: bool = False
 
     def __post_init__(self):
         if any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
@@ -18,6 +23,31 @@ class QualityDecision:
             raise ValueError("Quality decision requires both SHA-256 input fingerprints")
         if not isinstance(self.reference, str) or not self.reference.strip():
             raise ValueError("Quality decision requires a documented decision reference")
+        if not isinstance(self.purpose, str) or self.purpose not in {"quality", "test-only"}:
+            raise ValueError("Decision purpose must be quality or test-only")
+        if not isinstance(self.distance_reporting, str) or self.distance_reporting not in {"preserve", "magnitude"}:
+            raise ValueError("Unknown distance reporting convention")
+        if type(self.reference_nominals) is not bool:
+            raise ValueError("reference_nominals must be an explicit boolean")
+        if (not isinstance(self.form_result_fallbacks, tuple)
+                or any(not isinstance(v, str) for v in self.form_result_fallbacks)):
+            raise ValueError("Form result rules must be a tuple of supported control names")
+        forms = tuple(v.casefold().strip() for v in self.form_result_fallbacks)
+        if len(set(forms)) != len(forms) or set(forms) - {"parallelism", "perpendicularity"}:
+            raise ValueError("Only explicit Parallelism/Perpendicularity form fallback rules are supported")
+        object.__setattr__(self, 'form_result_fallbacks', forms)
+        if (not isinstance(self.historical_metric_columns, tuple)
+                or any(not isinstance(pair, tuple) or len(pair) != 2
+                       or any(not isinstance(v, str) for v in pair) for pair in self.historical_metric_columns)):
+            raise ValueError("Historical metric rules must be pairs of control name and printed column")
+        metrics = tuple((family.casefold().strip(), column) for family, column in self.historical_metric_columns)
+        if (len({family for family, _ in metrics}) != len(metrics)
+                or any(family not in {"position", "concentricity"} or column != "Deviation" for family, column in metrics)):
+            raise ValueError("Historical Position/Concentricity tests support only explicit printed Deviation")
+        object.__setattr__(self, 'historical_metric_columns', metrics)
+        reporting = self.distance_reporting != "preserve" or forms or metrics or self.reference_nominals
+        if reporting and self.purpose != "test-only":
+            raise ValueError("Unapproved reporting conventions require purpose test-only; production Quality approval is pending")
         if self.dimensional_units not in (None, "mm"):
             raise ValueError("Only an explicit millimetre Quality decision is supported")
         if self.serial_pair is not None and (
@@ -25,7 +55,7 @@ class QualityDecision:
             or any(not isinstance(v, str) or not v.strip() for v in self.serial_pair)
         ):
             raise ValueError("Quality serial_pair must contain the exact FAIR and report serials")
-        if self.dimensional_units is None and self.serial_pair is None:
+        if self.dimensional_units is None and self.serial_pair is None and not reporting and self.purpose != 'test-only':
             raise ValueError("Quality decision must record at least one confirmed convention")
 
     def validate_fingerprints(self, workbook_sha256, report_sha256):
@@ -34,13 +64,26 @@ class QualityDecision:
 
 def load_quality_decision(path: Path) -> QualityDecision:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    allowed = {"workbook_sha256", "report_sha256", "reference", "dimensional_units", "serial_pair"}
+    allowed = {"workbook_sha256", "report_sha256", "reference", "dimensional_units", "serial_pair",
+               "purpose", "distance_reporting", "form_result_fallbacks", "historical_metric_columns", "reference_nominals"}
     if not isinstance(data, dict) or set(data) - allowed:
         raise ValueError("Unrecognized Quality decision fields")
     if data.get("serial_pair") is not None:
         if not isinstance(data["serial_pair"], list):
             raise ValueError("Quality serial_pair must be a JSON array")
         data["serial_pair"] = tuple(data["serial_pair"])
+    if 'form_result_fallbacks' in data:
+        if not isinstance(data['form_result_fallbacks'], list):
+            raise ValueError('Form fallback rules must be a JSON array')
+        data['form_result_fallbacks'] = tuple(data['form_result_fallbacks'])
+    if 'historical_metric_columns' in data:
+        value = data['historical_metric_columns']
+        if isinstance(value, dict):
+            data['historical_metric_columns'] = tuple(value.items())
+        elif isinstance(value, list) and all(isinstance(pair, list) and len(pair) == 2 for pair in value):
+            data['historical_metric_columns'] = tuple(tuple(pair) for pair in value)
+        else:
+            raise ValueError('Historical metric rules must be a JSON object')
     try:
         return QualityDecision(**data)
     except TypeError as error:
@@ -53,12 +96,13 @@ def document_checks(form, report, decision):
     issues = list(form.issues) + list(report.issues)
     warnings = list(form.warnings) + list(report.warnings)
     applied = []
+    test_only = decision is not None and decision.purpose == 'test-only'
     for key in ("drawing", "part", "revision", "serial"):
         left, right = form.identities.get(key, ""), report.identities.get(key, "")
         if left and right and left != right:
             if key == "serial" and left.casefold() == "n/a" and right.casefold() != "n/a":
                 if decision and decision.serial_pair == (left, right):
-                    applied.append("exact non-applicable FAIR/report serial pair confirmed")
+                    applied.append("same-article serial pair assumed for TEST ONLY" if test_only else "exact non-applicable FAIR/report serial pair confirmed")
                 else:
                     issues.append("SERIAL_QUALITY_REQUIRED: non-applicable FAIR serial and numbered CMM serial require a documented same-article decision")
             else:
@@ -74,9 +118,12 @@ def document_checks(form, report, decision):
         issues.append(f"UNIT_CONFLICT_OR_UNSUPPORTED: workbook {form.units!r}; PDF {report.units!r}; only mm is supported")
     elif not all(units):
         if decision and decision.dimensional_units == "mm":
-            applied.append("absent dimensional units confirmed as mm for these input files")
+            applied.append("absent dimensional units assumed mm for TEST ONLY" if test_only else "absent dimensional units confirmed as mm for these input files")
         else:
             issues.append("UNITS_UNVERIFIED: absent dimensional units require a documented millimetre decision for both inputs")
     if decision:
-        warnings.append(f"QUALITY_RECORD: {decision.reference}; workbook SHA-256 {form.sha256}; report SHA-256 {report.sha256}; applied: {', '.join(applied) or 'no exception applied'}")
+        prefix = 'TEST_ONLY_ASSUMPTIONS: Quality confirmation PENDING; not for production or sign-off' if test_only else 'QUALITY_RECORD'
+        policies = (f"; reporting: distance={decision.distance_reporting}, form={decision.form_result_fallbacks}, "
+                    f"historical metrics={decision.historical_metric_columns}, reference nominals={decision.reference_nominals}") if test_only else ''
+        warnings.append(f"{prefix}: {decision.reference}; workbook SHA-256 {form.sha256}; report SHA-256 {report.sha256}; applied: {', '.join(applied) or 'no exception applied'}{policies}")
     return list(dict.fromkeys(issues)), list(dict.fromkeys(warnings)), common
