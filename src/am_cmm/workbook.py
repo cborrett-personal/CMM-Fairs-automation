@@ -1,0 +1,765 @@
+"""Discover Form 3 destinations and make a restricted OOXML workbook copy."""
+
+from collections import Counter, defaultdict
+from copy import copy
+from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+from io import BytesIO
+import os
+from pathlib import Path
+import posixpath
+import re
+from tempfile import NamedTemporaryFile
+from xml.dom import Node, minidom
+from xml.parsers.expat import ExpatError
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+
+
+_MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+_DOC_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+_PKG_REL = 'http://schemas.openxmlformats.org/package/2006/relationships'
+_CONTENT = 'http://schemas.openxmlformats.org/package/2006/content-types'
+_XML = 'http://www.w3.org/XML/1998/namespace'
+_XMLNS = 'http://www.w3.org/2000/xmlns/'
+_WORKBOOK = 'xl/workbook.xml'
+_RELATIONSHIPS = 'xl/_rels/workbook.xml.rels'
+_CONTENT_TYPES = '[Content_Types].xml'
+_WORKBOOK_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'
+_WORKSHEET_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml'
+_ADDRESS = re.compile(r'([A-Z]{1,3})([1-9][0-9]{0,6})')
+_SIMPLE_REFERENCE = re.compile(r"(?:(?:'((?:[^']|'')+)'|([^'!\[\]]+))!)?(\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6})")
+_CHAR_NO = re.compile(r'[0-9]+[A-Z]?')
+_EXCEL_ESCAPE = re.compile(r'_x([0-9a-fA-F]{4})_')
+_INVALID_TEXT = re.compile(r'[\x00-\x08\x0b-\x0d\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
+_NUMBERED_FIELD = re.compile(r'(?:[1-9]|1[0-9])[a-z]')
+_HEADINGS = {
+    '5charno': 'char', '5charnumber': 'char',
+    '7characteristicdesignator': 'type', '8requirement': 'requirement',
+    '9results': 'results', '10designedqualifiedtooling': 'tooling',
+}
+_ROLES = tuple(dict.fromkeys(_HEADINGS.values()))
+_METADATA_LABELS = {
+    'drawingno': 'drawing', 'drawingnumber': 'drawing',
+    'partno': 'part', 'partnumber': 'part',
+    'drawingrevision': 'revision', 'drawingrevisionlevel': 'revision', 'drawingrev': 'revision',
+    'revision': 'revision', 'revisionlevel': 'revision', 'issueno': 'revision', 'issuenumber': 'revision',
+    'serialno': 'serial', 'serialnumber': 'serial',
+    'unit': 'units', 'units': 'units', 'measurementunits': 'units',
+}
+_REVIEW_TITLE = 'DRAFT — A&M review required'
+_REVIEW_HEADERS = (
+    'Status', 'Char No.', 'Destination', 'Value written', 'Reason', 'Report', 'PDF page',
+    'CMM line', 'Visual lines', 'Source column', 'Source value', 'Element No.',
+    'Validation', 'Rule', 'Report SHA256', 'Existing value',
+)
+
+
+@dataclass(frozen=True)
+class Target:
+    char_no: str
+    type_label: str
+    requirement: str
+    results_cell: str
+    tooling_cell: str
+    existing_result: object
+    results_present: bool
+    existing_tooling: str
+    tooling_present: bool
+    issue: str = ''
+
+
+@dataclass(frozen=True)
+class Form3:
+    sheet_name: str
+    sheet_path: str
+    targets: tuple[Target, ...]
+    identities: dict[str, str]
+    units: str
+    issues: tuple[str, ...]
+    warnings: tuple[str, ...]
+    sha256: str
+
+
+@dataclass(frozen=True)
+class DraftPlan:
+    sheet_path: str
+    sheet_name: str
+    writes: dict[str, str]
+    review_rows: tuple[dict[str, object], ...]
+    metadata: dict[str, str]
+    messages: tuple[str, ...]
+
+
+def _elements(parent, local=None):
+    return [child for child in parent.childNodes if child.nodeType == Node.ELEMENT_NODE
+            and child.namespaceURI == parent.namespaceURI and (local is None or child.localName == local)]
+
+
+def _first(parent, local):
+    return next(iter(_elements(parent, local)), None) if parent is not None else None
+
+
+def _add(parent, local, before=None):
+    name = f'{parent.prefix}:{local}' if parent.prefix else local
+    node = parent.ownerDocument.createElementNS(parent.namespaceURI, name)
+    parent.insertBefore(node, before)
+    return node
+
+
+def _text(node):
+    if node is None:
+        return ''
+    return ''.join(child.data for child in node.childNodes if child.nodeType in (Node.TEXT_NODE, Node.CDATA_SECTION_NODE))
+
+
+def _excel_text(node):
+    runs = [element for child in _elements(node)
+            if (element := child if child.localName == 't' else _first(child, 't') if child.localName == 'r' else None) is not None]
+    decoded = _EXCEL_ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), ''.join(map(_text, runs)))
+    return decoded.encode('utf-16', 'surrogatepass').decode('utf-16', 'surrogatepass')
+
+
+def _normal(value):
+    return re.sub(r'[^a-z0-9]', '', value.casefold()) if isinstance(value, str) else ''
+
+
+def _coordinate(address):
+    match = _ADDRESS.fullmatch(address)
+    if not match:
+        raise ValueError(f'Unsupported XLSX cell address {address!r}')
+    col = 0
+    for letter in match[1]:
+        col = col * 26 + ord(letter) - ord('A') + 1
+    row = int(match[2])
+    if row > 1_048_576 or col > 16_384:
+        raise ValueError(f'Unsupported XLSX cell address {address!r}')
+    return row, col
+
+
+def _address(coordinate):
+    row, col = coordinate
+    letters = ''
+    while col:
+        col, remainder = divmod(col - 1, 26)
+        letters = chr(ord('A') + remainder) + letters
+    return f'{letters}{row}'
+
+
+@dataclass(frozen=True)
+class _Range:
+    corner: tuple[int, int]
+    end: tuple[int, int]
+
+    def covers(self, point):
+        return all(start <= value <= end for start, value, end in zip(self.corner, point, self.end))
+
+    def shares_column(self, other):
+        return max(self.corner[1], other.corner[1]) <= min(self.end[1], other.end[1])
+
+
+def _range(value):
+    first, separator, last = value.partition(':')
+    bounds = _Range(_coordinate(first), _coordinate(last) if separator else _coordinate(first))
+    if not bounds.covers(bounds.corner):
+        raise ValueError(f'Invalid XLSX cell range {value!r}')
+    return bounds
+
+
+def _document(archive, path, namespace, tag):
+    try:
+        doc = minidom.parseString(archive.read(path))
+    except (ExpatError, KeyError) as exc:
+        raise ValueError(f'Missing or invalid XLSX package part {path}') from exc
+    root = doc.documentElement
+    if doc.doctype or root.namespaceURI != namespace or root.localName != tag:
+        raise ValueError(f'Unsupported XLSX XML in {path}')
+    return root
+
+
+def _first_required(parent, local):
+    element = _first(parent, local)
+    if element is None:
+        raise ValueError(f'Missing {local} in XLSX package')
+    return element
+
+
+class _Sheet:
+    def __init__(self, path, name, root, strings):
+        self.path, self.name, self.root, self.strings = path, name, root, strings
+        self.data = _first_required(root, 'sheetData')
+        self.rows = {}
+        self.cells = {}
+        self.merges = [_range(node.getAttribute('ref')) for node in _elements(_first(root, 'mergeCells') or root, 'mergeCell')]
+        self.formula_ranges = []
+        for row in _elements(self.data, 'row'):
+            index = int(row.getAttribute('r'))
+            if index in self.rows or not 1 <= index <= 1_048_576:
+                raise ValueError(f'Invalid or repeated row in {name}')
+            self.rows[index] = row
+            for cell in _elements(row, 'c'):
+                point = _coordinate(cell.getAttribute('r'))
+                if point[0] != index or point in self.cells:
+                    raise ValueError(f'Invalid or repeated cell in {name}: {_address(point)}')
+                self.cells[point] = cell
+                formula = _first(cell, 'f')
+                if formula is not None and formula.hasAttribute('ref'):
+                    self.formula_ranges.append(_range(formula.getAttribute('ref')))
+
+    def bounds(self, point):
+        matches = [merge for merge in self.merges if merge.covers(point)]
+        if len(matches) > 1:
+            raise ValueError(f'Overlapping merge ranges at {self.name}!{_address(point)}')
+        return matches[0] if matches else _Range(point, point)
+
+    def value(self, point):
+        cell = self.cells.get(point)
+        if cell is None:
+            return None
+        formula = _first(cell, 'f')
+        if formula is not None:
+            return '=' + _text(formula)
+        kind = cell.getAttribute('t')
+        if kind == 'inlineStr':
+            inline = _first(cell, 'is')
+            return _excel_text(inline) if inline is not None else None
+        value = _first(cell, 'v')
+        raw = _text(value)
+        if kind == 'str' and value is not None:
+            return raw
+        if raw == '':
+            return None
+        if kind == 's':
+            if not raw.isascii() or not raw.isdecimal() or int(raw) >= len(self.strings):
+                raise ValueError(f'Invalid shared string at {self.name}!{_address(point)}')
+            return self.strings[int(raw)]
+        if kind == 'b':
+            return raw == '1' if raw in {'0', '1'} else raw
+        if kind in {'', 'n'}:
+            try:
+                return int(raw) if re.fullmatch(r'-?[0-9]+', raw) else Decimal(raw)
+            except (InvalidOperation, ValueError):
+                pass
+        return raw
+
+
+def _related_path(parent, relationship):
+    if relationship.getAttribute('TargetMode').casefold() == 'external':
+        raise ValueError('Unsupported external XLSX document part')
+    target = relationship.getAttribute('Target')
+    path = posixpath.normpath(target.lstrip('/') if target.startswith('/') else posixpath.join(posixpath.dirname(parent), target))
+    if not target or '\\' in target or ':' in target or path.startswith('../'):
+        raise ValueError(f'Unsupported XLSX relationship target {target!r}')
+    return path
+
+
+class _Package:
+    def __init__(self, archive):
+        files = archive.infolist()
+        self.names = {entry.filename.casefold() for entry in files}
+        if len(files) != len(self.names) or any(entry.flag_bits & 1 for entry in files):
+            raise ValueError('Unsupported XLSX package with duplicate or encrypted members')
+        if any('_xmlsignatures/' in name or name.endswith('/vbaproject.bin') for name in self.names):
+            raise ValueError('Digitally signed and macro-enabled XLSX packages are unsupported')
+        self.content_types = _document(archive, _CONTENT_TYPES, _CONTENT, 'Types')
+        overrides = _elements(self.content_types, 'Override')
+        self.types = {element.getAttribute('PartName'): element.getAttribute('ContentType') for element in overrides}
+        if len(self.types) != len(overrides) or self.types.get(f'/{_WORKBOOK}') != _WORKBOOK_TYPE:
+            raise ValueError('Unsupported XLSX workbook content type')
+        if any('macroenabled' in value.casefold() or 'digital-signature' in value.casefold() for value in self.types.values()):
+            raise ValueError('Digitally signed and macro-enabled XLSX packages are unsupported')
+        package_rels = _document(archive, '_rels/.rels', _PKG_REL, 'Relationships')
+        office_docs = [node for node in _elements(package_rels, 'Relationship')
+                       if node.getAttribute('Type') == f'{_DOC_REL}/officeDocument']
+        if len(office_docs) != 1 or _related_path('', office_docs[0]) != _WORKBOOK:
+            raise ValueError('Unsupported XLSX office document structure')
+        self.workbook = _document(archive, _WORKBOOK, _MAIN, 'workbook')
+        self.rels = _document(archive, _RELATIONSHIPS, _PKG_REL, 'Relationships')
+        relationships = _elements(self.rels, 'Relationship')
+        self.rel_ids = {node.getAttribute('Id'): node for node in relationships}
+        if len(self.rel_ids) != len(relationships) or '' in self.rel_ids:
+            raise ValueError('Invalid XLSX workbook relationships')
+        strings = []
+        self.number_formats = [0]
+        for rel in relationships:
+            kind = rel.getAttribute('Type')
+            if kind == f'{_DOC_REL}/sharedStrings':
+                node = _document(archive, _related_path(_WORKBOOK, rel), _MAIN, 'sst')
+                strings = [_excel_text(entry) for entry in _elements(node, 'si')]
+            elif kind == f'{_DOC_REL}/styles':
+                node = _document(archive, _related_path(_WORKBOOK, rel), _MAIN, 'styleSheet')
+                xfs = _first(node, 'cellXfs')
+                if xfs is not None:
+                    self.number_formats = [int(xf.getAttribute('numFmtId') or 0) for xf in _elements(xfs, 'xf')]
+        self.worksheet_list = _first_required(self.workbook, 'sheets')
+        self.sheet_nodes = _elements(self.worksheet_list, 'sheet')
+        self.sheets = {}
+        names = set()
+        paths = set()
+        for sheet in self.sheet_nodes:
+            rel = self.rel_ids.get(sheet.getAttributeNS(_DOC_REL, 'id'))
+            name = sheet.getAttribute('name')
+            if rel is None or not name or name.casefold() in names:
+                raise ValueError('Invalid or repeated worksheet in XLSX workbook')
+            names.add(name.casefold())
+            if rel.getAttribute('Type') == f'{_DOC_REL}/chartsheet':
+                continue
+            path = _related_path(_WORKBOOK, rel)
+            if (rel.getAttribute('Type') != f'{_DOC_REL}/worksheet' or path in paths
+                    or self.types.get(f'/{path}') != _WORKSHEET_TYPE):
+                raise ValueError(f'Missing or unsupported XLSX worksheet {name!r}')
+            paths.add(path)
+            root = _document(archive, path, _MAIN, 'worksheet')
+            self.sheets[name.casefold()] = _Sheet(path, name, root, strings)
+
+
+def _is_review(sheet):
+    return (re.fullmatch(r'cmm review(?: [1-9][0-9]*)?', sheet.name.casefold()) is not None
+            and sheet.value((1, 1)) == _REVIEW_TITLE and sheet.value((8, 1)) == _REVIEW_HEADERS[0])
+
+
+def _metadata_label(value):
+    if isinstance(value, str) and not value.startswith('='):
+        return _METADATA_LABELS.get(re.sub(r'^\d+', '', _normal(value)))
+    return None
+
+
+def _plain_integer_format(package, cell):
+    style = int(cell.getAttribute('s') or 0)
+    return 0 <= style < len(package.number_formats) and package.number_formats[style] in {0, 1}
+
+
+def _identity_at(package, sheet, point):
+    seen = set()
+    plain_integer = True
+    while point in sheet.cells and (sheet.path, point) not in seen:
+        seen.add((sheet.path, point))
+        cell = sheet.cells[point]
+        formula = _first(cell, 'f')
+        if formula is None:
+            value = sheet.value(point)
+            kind = cell.getAttribute('t')
+            if kind in {'inlineStr', 's', 'str'} and isinstance(value, str) and value.strip():
+                return value.strip()
+            if (type(value) is int and kind in {'', 'n'} and plain_integer
+                    and _plain_integer_format(package, cell)):
+                return str(value)
+            break
+        match = _SIMPLE_REFERENCE.fullmatch(_text(formula).strip())
+        if match is None or formula.getAttribute('t') not in {'', 'normal'}:
+            break
+        plain_integer = plain_integer and _plain_integer_format(package, cell)
+        named_sheet = (match[1] or match[2] or '').replace("''", "'")
+        if named_sheet:
+            sheet = package.sheets.get(named_sheet.casefold())
+            if sheet is None or '[' in named_sheet or ']' in named_sheet:
+                break
+        try:
+            point = _coordinate(match[3].replace('$', '').upper())
+        except ValueError:
+            break
+        # Excel references to non-anchor cells do not inherit a merged label's value.
+        if sheet.bounds(point).corner != point:
+            break
+    return ''
+
+
+def _read_metadata(package, sheet, header):
+    candidates = defaultdict(dict)
+    for point in sorted(sheet.cells):
+        row, col = point
+        key = _metadata_label(sheet.value(point))
+        if key is None:
+            continue
+        header_only = key != 'units'
+        if header_only and row >= header:
+            continue
+        bounds = sheet.bounds(point)
+        if bounds.corner != point or (header_only and bounds.end[0] >= header):
+            continue
+        for adjacent in ((row, bounds.end[1] + 1), (bounds.end[0] + 1, col)):
+            if header_only and adjacent[0] >= header:
+                continue
+            value_bounds = sheet.bounds(adjacent)
+            if header_only and value_bounds.end[0] >= header:
+                continue
+            anchor = value_bounds.corner
+            value = sheet.value(anchor)
+            if value is None or not str(value).strip() or _metadata_label(value) is not None:
+                continue
+            identity = _identity_at(package, sheet, anchor)
+            if key == 'units' and identity.casefold() in {'mm', 'millimeters', 'millimetres'}:
+                identity = 'mm'
+            candidates[key][f'{sheet.name}!{_address(anchor)}'] = identity
+    identities = {}
+    issues = []
+    for key, choices in candidates.items():
+        unverified = [location for location, value in choices.items() if not value]
+        if unverified:
+            issues.append(f'WORKBOOK_METADATA_UNVERIFIED: {key} at {", ".join(unverified)}')
+        elif len(set(choices.values())) > 1:
+            evidence = ', '.join(f'{location} = {value!r}' for location, value in choices.items())
+            issues.append(f'WORKBOOK_METADATA_AMBIGUOUS: competing values for {key} at {evidence}')
+        else:
+            identities[key] = next(iter(choices.values()))
+    units = identities.pop('units', '')
+    return identities, units, issues
+
+
+def _find_header(sheets):
+    complete, incomplete, duplicate = [], [], []
+    for sheet in sheets:
+        labels = []
+        for point in sorted(sheet.cells):
+            role = _HEADINGS.get(_normal(sheet.value(point)))
+            if role:
+                bounds = sheet.bounds(point)
+                if bounds.corner == point:
+                    labels.append((role, bounds))
+        for row in sorted({bounds.corner[0] for _, bounds in labels}):
+            hits = defaultdict(list)
+            for role, bounds in labels:
+                if bounds.corner[0] <= row <= bounds.end[0]:
+                    hits[role].append(bounds.corner[1])
+            where = f'{sheet.name} row {row}'
+            if len(hits) >= len(_ROLES) - 1 and any(len(columns) > 1 for columns in hits.values()):
+                duplicate.append(where)
+            elif len(hits) == len(_ROLES):
+                complete.append((sheet, row, {role: columns[0] for role, columns in hits.items()}))
+            elif len(hits) >= len(_ROLES) - 1:
+                incomplete.append(f'{where} missing {", ".join(role for role in _ROLES if role not in hits)}')
+    if duplicate:
+        return None, f'DUPLICATE_FORM3_HEADINGS: {", ".join(duplicate)}'
+    if len(complete) > 1:
+        return None, 'AMBIGUOUS_FORM3_TABLE: ' + ', '.join(f'{sheet.name} row {row}' for sheet, row, _ in complete)
+    if not complete or incomplete:
+        detail = ', '.join(incomplete) or 'required numbered headings 5, 7, 8, 9 and 10'
+        return None, f'FORM3_HEADINGS_MISSING: {detail}'
+    return complete[0], ''
+
+
+def _targets(package, sheet, header, columns):
+    targets, issues = [], []
+    seen_char_cells = set()
+    char_column = columns['char']
+    formula_char_cells = set()
+    # A formula range may supply a Char No. even if its cell has no stored value.
+    for area in sheet.formula_ranges:
+        point = max(header + 1, area.corner[0]), char_column
+        if area.covers(point):
+            formula_char_cells.add(point)
+    header_ranges = {role: sheet.bounds((header, col)) for role, col in columns.items()}
+    header_cells = {bounds.corner for bounds in header_ranges.values()}
+    for point in sheet.cells:
+        if point not in header_cells and point[0] <= header and _NUMBERED_FIELD.match(_normal(sheet.value(point))):
+            bounds = sheet.bounds(point)
+            if bounds.corner == point and header <= bounds.end[0]:
+                header_ranges[_address(point)] = bounds
+    neighboring_fields = {
+        role: [bounds for field, bounds in header_ranges.items() if field != role]
+        for role in ('results', 'tooling')
+    }
+    for row in sorted(sheet.rows):
+        if row <= header:
+            continue
+        ranges = {role: sheet.bounds((row, col)) for role, col in columns.items()}
+        points = {role: bounds.corner for role, bounds in ranges.items()}
+        char_cell = points['char']
+        if char_cell in header_cells or char_cell in seen_char_cells:
+            continue
+        has_formula = _first(sheet.cells.get(char_cell), 'f') is not None
+        if has_formula or any(area.covers(char_cell) for area in sheet.formula_ranges):
+            formula_char_cells.add(char_cell)
+            char = sheet.value(char_cell) if has_formula else '(formula-controlled)'
+        else:
+            char = sheet.value(char_cell)
+        if char is None or not str(char).strip():
+            continue
+        seen_char_cells.add(char_cell)
+        raw_code = str(char).strip()
+        code = raw_code.upper()
+        result, tooling = (sheet.value(points[role]) for role in ('results', 'tooling'))
+        issues_for_row = []
+        if type(char) in {int, Decimal} and (type(char) is not int or not _plain_integer_format(package, sheet.cells[char_cell])):
+            code = f'{raw_code} (display unverified)'
+            issues.append(
+                f'UNVERIFIED_CHAR_NO_FORMAT: {sheet.name}!{_address(char_cell)} '
+                'cannot be verified as an integer in General or 0 format'
+            )
+        elif type(char) not in {str, int} or not _CHAR_NO.fullmatch(code):
+            code = raw_code
+            issues_for_row.append('UNSUPPORTED_CHAR_NO: unable to verify the characteristic label')
+        if any(ranges[role].corner[0] != ranges[role].end[0] for role in ('char', 'type', 'requirement')):
+            issues_for_row.append('AMBIGUOUS_FORM3_ROW: characteristic fields span multiple rows')
+        if len(set(points.values())) != len(points) or any(point in header_cells for point in points.values()):
+            issues_for_row.append('AMBIGUOUS_FORM3_ROW: overlapping characteristic fields or headings')
+        if any(ranges[role].shares_column(field) for role, fields in neighboring_fields.items() for field in fields):
+            issues_for_row.append('AMBIGUOUS_FORM3_ROW: a Result or Tooling merge crosses another numbered field')
+        if any(area.covers(points[role]) for area in sheet.formula_ranges for role in ('results', 'tooling')):
+            issues_for_row.append('FORMULA_DESTINATION: an existing formula controls a destination')
+        targets.append(Target(
+            code, str(sheet.value(points['type']) or ''), str(sheet.value(points['requirement']) or ''),
+            _address(points['results']), _address(points['tooling']), result, result is not None,
+            '' if tooling is None else str(tooling), tooling is not None, ' | '.join(issues_for_row),
+        ))
+    for point in sorted(formula_char_cells):
+        issues.append(
+            f'UNVERIFIED_CHAR_NO_FORMULA: {sheet.name}!{_address(point)} '
+            'has a formula-based Char No. that could conceal a duplicate key'
+        )
+    for key, values in (
+        ('DUPLICATE_CHAR_NO', (target.char_no for target in targets if _CHAR_NO.fullmatch(target.char_no))),
+        ('SHARED_RESULTS_DESTINATION', (target.results_cell for target in targets)),
+    ):
+        duplicates = [value for value, count in Counter(values).items() if count > 1]
+        if duplicates:
+            issues.append(f'{key}: {", ".join(duplicates)}')
+    tooling_counts = Counter(target.tooling_cell for target in targets)
+    overlaps = sorted(set(tooling_counts).intersection(target.results_cell for target in targets))
+    if overlaps:
+        issues.append(f'OVERLAPPING_RESULTS_TOOLING: {", ".join(overlaps)}')
+    targets = [replace(target, issue=target.issue or 'SHARED_TOOLING_DESTINATION: multiple characteristics share Tooling')
+               if tooling_counts[target.tooling_cell] > 1 else target for target in targets]
+    return tuple(targets), issues
+
+
+def _discover(package, digest):
+    sheets = [sheet for sheet in package.sheets.values() if not _is_review(sheet)]
+    header, heading_issue = _find_header(sheets)
+    if header is None:
+        return Form3('', '', (), {}, '', (heading_issue,), (), digest)
+    sheet, row, columns = header
+    identities, units, issues = _read_metadata(package, sheet, row)
+    targets, destination_issues = _targets(package, sheet, row, columns)
+    return Form3(sheet.name, '' if destination_issues else sheet.path, targets, identities, units,
+                 tuple(issues + destination_issues), (), digest)
+
+
+def _source_bytes(path):
+    if path.suffix.casefold() != '.xlsx':
+        raise ValueError('A standard .xlsx workbook is required')
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f'Cannot read XLSX workbook {path.name}: {exc.strerror}') from exc
+
+
+def read_form3(path: Path) -> Form3:
+    """Read the source package without recalculating it or writing to disk."""
+    source = _source_bytes(Path(path))
+    try:
+        with ZipFile(BytesIO(source)) as archive:
+            return _discover(_Package(archive), sha256(source).hexdigest())
+    except (BadZipFile, NotImplementedError, RuntimeError) as exc:
+        raise ValueError('Unreadable or unsupported XLSX package, including encrypted workbooks') from exc
+
+
+def _with_text(cell, value):
+    if len(value.encode('utf-16-le', 'surrogatepass')) // 2 > 32_767:
+        raise ValueError('Draft text exceeds the Excel cell limit')
+    cell.setAttribute('t', 'inlineStr')
+    for child in _elements(cell):
+        if child.localName in {'v', 'is'}:
+            cell.removeChild(child)
+    inline = _add(cell, 'is', _first(cell, 'extLst'))
+    text = _add(inline, 't')
+    text.setAttributeNS(_XML, 'xml:space', 'preserve')
+    escaped = _EXCEL_ESCAPE.sub(lambda match: '_x005F_' + match[0][1:], value)
+    escaped = _INVALID_TEXT.sub(lambda match: f'_x{ord(match[0]):04X}_', escaped)
+    text.appendChild(cell.ownerDocument.createTextNode(escaped))
+
+
+def _ordered_insert(parent, local, field, rank, new_rank):
+    before = next((node for node in _elements(parent, local) if rank(node.getAttribute(field)) > new_rank), None)
+    return _add(parent, local, before)
+
+
+def _write_cells(sheet, writes):
+    for point, value in sorted((_coordinate(address), value) for address, value in writes.items()):
+        row_no, col = point
+        row = sheet.rows.get(row_no)
+        if row is None:
+            row = _ordered_insert(sheet.data, 'row', 'r', int, row_no)
+            row.setAttribute('r', str(row_no))
+            sheet.rows[row_no] = row
+        cell = sheet.cells.get(point)
+        if cell is None:
+            cell = _ordered_insert(row, 'c', 'r', lambda address: _coordinate(address)[1], col)
+            cell.setAttribute('r', _address(point))
+        _with_text(cell, value)
+
+
+def _validate_writes(plan, form):
+    if not plan.writes:
+        return
+    if (form.issues or plan.metadata.get('status') == 'BLOCKED' or not form.sheet_path
+            or (plan.sheet_path, plan.sheet_name) != (form.sheet_path, form.sheet_name)):
+        raise ValueError('The draft plan cannot write to an unresolved or blocked Form 3')
+    allowed = set()
+    for target in form.targets:
+        if (target.issue or target.results_present or target.results_cell not in plan.writes
+                or (target.tooling_present and target.existing_tooling.strip().casefold() != 'cmm')):
+            continue
+        allowed.add(target.results_cell)
+        if not target.tooling_present and plan.writes.get(target.tooling_cell) == 'CMM':
+            allowed.add(target.tooling_cell)
+    if not plan.writes.keys() <= allowed or any(not isinstance(value, str) or not value.strip() for value in plan.writes.values()):
+        raise ValueError('The draft plan contains a write outside a verified blank Result or Tooling cell')
+
+
+def _serialize(root):
+    return root.ownerDocument.toxml(encoding='UTF-8')
+
+
+def _review_xml(plan, source_name):
+    doc = minidom.getDOMImplementation().createDocument(_MAIN, 'worksheet', None)
+    worksheet = doc.documentElement
+    worksheet.setAttributeNS(_XMLNS, 'xmlns', _MAIN)
+    cols = _add(worksheet, 'cols')
+    for index, width in enumerate((24, 12, 32, 18, 60, 30, 12, 12, 14, 14, 18, 14, 52, 18, 28, 20), 1):
+        col = _add(cols, 'col')
+        col.setAttribute('min', str(index))
+        col.setAttribute('max', str(index))
+        col.setAttribute('width', str(width))
+        col.setAttribute('customWidth', '1')
+    data = _add(worksheet, 'sheetData')
+    metadata = plan.metadata
+    source_rows = [
+        (_REVIEW_TITLE,),
+        (f'Source PDF — {metadata.get("report", "")} | SHA-256 {metadata.get("report_sha256", "")}',),
+        (f'Source workbook — {source_name} | SHA-256 {metadata.get("workbook_sha256", "")}',),
+        (f'Rule — {metadata.get("rule", "")}',),
+        (f'Identity — {metadata.get("identity", "")}',),
+        (f'{metadata.get("status", "DRAFT")} — {metadata.get("summary", "")}',),
+        (), _REVIEW_HEADERS,
+    ]
+    audit = list(plan.review_rows)
+    existing_messages = {str(entry.get('Reason', '')) for entry in audit}
+    audit.extend({'Status': 'NOTE', 'Reason': message} for message in plan.messages if message not in existing_messages)
+    source_rows.extend(tuple(entry.get(header, '') for header in _REVIEW_HEADERS) for entry in audit)
+    if len(source_rows) > 1_048_576:
+        raise ValueError('Draft review exceeds the Excel row limit')
+    for row_no, values in enumerate(source_rows, 1):
+        if not values:
+            continue
+        row = _add(data, 'row')
+        row.setAttribute('r', str(row_no))
+        for col, value in enumerate(values, 1):
+            if value is not None and value != '':
+                cell = _add(row, 'c')
+                cell.setAttribute('r', _address((row_no, col)))
+                _with_text(cell, str(value))
+    return _serialize(worksheet)
+
+
+def _unused(used, name):
+    index = 1
+    while name(index) in used:
+        index += 1
+    return name(index)
+
+
+def _append_review(package):
+    existing_names = {sheet.getAttribute('name').casefold() for sheet in package.sheet_nodes}
+    name = _unused(existing_names, lambda index: 'cmm review' if index == 1 else f'cmm review {index}').title()
+    paths = package.names | {part.lstrip('/').casefold() for part in package.types}
+    path = _unused(paths, lambda index: f'xl/worksheets/sheet{index}.xml')
+    rel_id = _unused(package.rel_ids, lambda index: f'rId{index}')
+    sheet_ids = [int(sheet.getAttribute('sheetId')) for sheet in package.sheet_nodes]
+    if len(set(sheet_ids)) != len(sheet_ids) or any(not 1 <= index < 4_294_967_295 for index in sheet_ids):
+        raise ValueError('Invalid or exhausted XLSX sheet IDs')
+    sheet = _add(package.worksheet_list, 'sheet')
+    sheet.setAttribute('name', name.replace('Cmm', 'CMM'))
+    name = sheet.getAttribute('name')
+    sheet.setAttribute('sheetId', str(1 + max(sheet_ids, default=0)))
+    sheet.setAttributeNS(_XMLNS, 'xmlns:r', _DOC_REL)
+    sheet.setAttributeNS(_DOC_REL, 'r:id', rel_id)
+    rel = _add(package.rels, 'Relationship')
+    rel.setAttribute('Id', rel_id)
+    rel.setAttribute('Type', f'{_DOC_REL}/worksheet')
+    rel.setAttribute('Target', path.removeprefix('xl/'))
+    override = _add(package.content_types, 'Override')
+    override.setAttribute('PartName', '/' + path)
+    override.setAttribute('ContentType', _WORKSHEET_TYPE)
+    calc = _first(package.workbook, 'calcPr')
+    if calc is None:
+        following = {'oleSize', 'customWorkbookViews', 'pivotCaches', 'smartTagPr', 'smartTagTypes',
+                     'webPublishing', 'fileRecoveryPr', 'webPublishObjects', 'extLst'}
+        before = next((node for node in _elements(package.workbook) if node.localName in following), None)
+        calc = _add(package.workbook, 'calcPr', before)
+    calc.setAttribute('calcMode', 'auto')
+    calc.setAttribute('fullCalcOnLoad', '1')
+    calc.setAttribute('forceFullCalc', '1')
+    return name, path
+
+
+def _reopen(path, review_name, plan):
+    with ZipFile(path) as archive:
+        broken = archive.testzip()
+        if broken:
+            raise ValueError(f'Draft validation failed for package part {broken}')
+        package = _Package(archive)
+        review = package.sheets.get(review_name.casefold())
+        if review is None or not _is_review(review):
+            raise ValueError('Draft validation could not find the appended review worksheet')
+        if plan.writes:
+            form = package.sheets[plan.sheet_name.casefold()]
+            for address, value in plan.writes.items():
+                point = _coordinate(address)
+                if form.value(point) != value or form.cells[point].getAttribute('t') != 'inlineStr':
+                    raise ValueError(f'Draft validation failed for destination {address}')
+
+
+def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
+    """Patch a package snapshot and publish only a validated, non-colliding draft."""
+    input_path, output_path = Path(input_path), Path(output_path)
+    if output_path.suffix.casefold() != '.xlsx':
+        raise ValueError('Draft output must use the .xlsx extension')
+    if (output_path.resolve() == input_path.resolve() or os.path.lexists(output_path)):
+        raise ValueError('Draft output must be a new path and cannot overwrite a file')
+    source = _source_bytes(input_path)
+    digest = sha256(source).hexdigest()
+    expected = plan.metadata.get('workbook_sha256')
+    if expected and expected != digest:
+        raise ValueError('Workbook changed during transfer; no draft was published')
+    plan = replace(plan, metadata={**plan.metadata, 'workbook_sha256': digest})
+    temporary = None
+    try:
+        with ZipFile(BytesIO(source)) as original:
+            package = _Package(original)
+            form = _discover(package, digest)
+            _validate_writes(plan, form)
+            review_name, review_path = _append_review(package)
+            changes = {
+                _WORKBOOK: _serialize(package.workbook),
+                _RELATIONSHIPS: _serialize(package.rels),
+                _CONTENT_TYPES: _serialize(package.content_types),
+            }
+            if plan.writes:
+                sheet = package.sheets[form.sheet_name.casefold()]
+                _write_cells(sheet, plan.writes)
+                changes[sheet.path] = _serialize(sheet.root)
+            review = _review_xml(plan, input_path.name)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(prefix='.cmm-draft-', suffix='.xlsx', dir=output_path.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                with ZipFile(handle, 'w', compression=ZIP_DEFLATED) as draft:
+                    draft.comment = original.comment
+                    for info in original.infolist():
+                        payload = changes[info.filename] if info.filename in changes else original.read(info)
+                        draft.writestr(copy(info), payload)
+                    draft.writestr(review_path, review)
+        _reopen(temporary, review_name, plan)
+        if sha256(_source_bytes(input_path)).hexdigest() != digest:
+            raise ValueError('Workbook changed during transfer; no draft was published')
+        # Publishing a hard link is atomic and refuses to replace a racing destination.
+        try:
+            os.link(temporary, output_path)
+        except FileExistsError as exc:
+            raise ValueError('Draft output was created by another process') from exc
+    except (BadZipFile, NotImplementedError, RuntimeError) as exc:
+        raise ValueError('Unreadable or unsupported XLSX package, including encrypted workbooks') from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return output_path
