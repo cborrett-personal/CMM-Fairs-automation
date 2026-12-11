@@ -60,7 +60,7 @@ def test_repeat_mode_distance_saves_scalar_actual_and_withholds_uncertainty(tmp_
     review = book['CMM Review']
     headers = [c.value for c in review[8]]
     rows = [dict(zip(headers, values, strict=True)) for values in review.iter_rows(min_row=9, values_only=True) if values[0]]
-    row, = [r for r in rows if str(r['Char No.']) == '1']
+    row, = [r for r in rows if str(r['Char No.']) == '1' and r['Source kind'] == 'Machine record']
     assert str(row['PDF page']) == '1' and str(row['CMM line']) == '470'
     assert row['Source column'] == 'Actual' and row['Source value'] == '+14.2730'
     if held:
@@ -69,6 +69,7 @@ def test_repeat_mode_distance_saves_scalar_actual_and_withholds_uncertainty(tmp_
         assert row['Value written'] in (None, '')
         if annotation:
             assert any(r['Status'] == 'ANNOTATION' and r['Source value'] == 'PASS' for r in rows)
+            assert any(r['Source kind'] == 'Balloon text' and r['Destination'] == "'AS9102 Form 3'!G17" for r in rows)
     else:
         assert book['AS9102 Form 3']['G17'].data_type == 's'
         assert row['Status'] == 'TRANSFERRED'

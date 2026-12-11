@@ -25,6 +25,8 @@ def main(argv=None):
         outcome = transfer_with_record(args.form3, args.report, args.output, decision_path=args.quality_decision)
         if getattr(outcome, 'test_only', False):
             print("TEST ONLY — Quality confirmation pending. Not for production or sign-off.")
+        if getattr(outcome, 'coverage', {}):
+            print(f"Transfer coverage: {outcome.coverage['status']}")
         print(f"Draft saved: {outcome.output_path}")
         for message in outcome.messages:
             print(message)

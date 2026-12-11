@@ -212,7 +212,7 @@ def test_repeat_radius_suffix_keeps_component_and_parent_balloon_note_gates(tmp_
         form = book["AS9102 Form 3"]
         assert form["G22"].value == (None if held else "3.0040")
         assert form["J22"].value == (None if held else "CMM")
-        row, = _rows(book, "45A")
+        row, = [r for r in _rows(book, "45A") if r["Source kind"] == "Machine record"]
         assert str(row["CMM Dim No."]) == "45" and row["Element name"] == "45A"
         assert str(row["Source record"]) == "1"
         if held:

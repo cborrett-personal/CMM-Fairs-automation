@@ -17,6 +17,9 @@ FIXTURES = ROOT / "tests" / "fixtures"
 ALL_TARGETS_ACCOUNTED_FOR = (
     "0 transferred; 0 unresolved Form 3 targets; 1 unmatched CMM reading; "
     "5 existing retained; 0 out of tolerance"
+    " | Coverage INCOMPLETE — 6 source items (6 machine records, 0 balloon text payloads), "
+    "0 copied this run, 3 retained unverified, 2 held, 1 orphans. "
+    "5 measurement targets, 0 newly written, 5 existing populated, 0 blank/unresolved. 0 excluded note rows."
 )
 
 
@@ -102,9 +105,9 @@ def test_ambiguous_readings_count_as_one_unresolved_target(tmp_path):
         FIXTURES / "form3-candidate.xlsx", FIXTURES / "geopak.pdf", tmp_path / "draft.xlsx"
     )
 
-    assert outcome.messages[0] == (
+    assert outcome.messages[0].startswith(
         "1 transferred; 1 unresolved Form 3 target; 0 unmatched CMM readings; "
-        "3 existing retained; 0 out of tolerance"
+        "3 existing retained; 0 out of tolerance | Coverage INCOMPLETE"
     )
     assert outcome.review_count == 1
     assert outcome.unmatched_source_count == 0
@@ -118,9 +121,9 @@ def test_global_block_shows_unresolved_targets_and_unmatched_reading(tmp_path):
     outcome = transfer(FIXTURES / "form3-candidate.xlsx", pdf, tmp_path / "draft.xlsx")
 
     assert outcome.blocked
-    assert outcome.messages[0] == (
+    assert outcome.messages[0].startswith(
         "0 transferred; 2 unresolved Form 3 targets; 1 unmatched CMM reading; "
-        "3 existing retained; 0 out of tolerance"
+        "3 existing retained; 0 out of tolerance | Coverage INCOMPLETE"
     )
     assert outcome.review_count == 2
     assert outcome.unmatched_source_count == 1

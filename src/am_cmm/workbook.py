@@ -75,6 +75,7 @@ _REVIEW_HEADERS = (
     'Source record', 'CMM Dim No.', 'Element name',
     'Source Actual', 'Source Deviation', 'Source Error', 'Axis', 'Detail axis', 'Detail nominal', 'Detail Actual',
     'FAIR requirement', 'Candidate targets',
+    'Source kind', 'Source annotation', 'Balloon label', 'Tooling destination',
 )
 
 
@@ -404,14 +405,32 @@ def _metadata_label(value):
     return None
 
 
-def _plain_integer_format(package, cell):
-    style = int(cell.getAttribute('s') or 0)
+def _effective_style(sheet, point):
+    """Resolve cell/row/column style; ambiguous inheritance is unverified."""
+    cell = sheet.cells.get(point)
+    row = sheet.rows.get(point[0])
+    for field in (cell, row):
+        if field is not None and field.hasAttribute('s'):
+            if field is row and field.getAttribute('customFormat').casefold() not in {'1', 'true'}:
+                return -1
+            return int(field.getAttribute('s'))
+    columns = _first(sheet.root, 'cols')
+    styles = set()
+    if columns is not None:
+        for column in _elements(columns, 'col'):
+            if int(column.getAttribute('min')) <= point[1] <= int(column.getAttribute('max')):
+                styles.add(int(column.getAttribute('style') or 0))
+    return next(iter(styles)) if len(styles) == 1 else (-1 if styles else 0)
+
+
+def _plain_integer_format(package, cell, style=None):
+    style = int(cell.getAttribute('s') or 0) if style is None else style
     return 0 <= style < len(package.number_formats) and package.number_formats[style] in {0, 1}
 
 
-def _integer_identifier(package, cell, value):
+def _integer_identifier(package, cell, value, *, style=None):
     raw = _text(_first(cell, 'v'))
-    if not _EXCEL_NUMBER.fullmatch(raw) or not _plain_integer_format(package, cell):
+    if not _EXCEL_NUMBER.fullmatch(raw) or not _plain_integer_format(package, cell, style):
         return ''
     if type(value) is int:
         return str(value) if abs(value) < 10**15 else ''
@@ -449,6 +468,10 @@ def _identity_at(package, sheet, point):
     while point in sheet.cells and (sheet.path, point) not in seen:
         seen.add((sheet.path, point))
         cell = sheet.cells[point]
+        style = _effective_style(sheet, point)
+        if (not (0 <= style < len(package.number_formats) and package.number_formats[style] in {0, 1, 49})
+                or _conditional_display_issue(package, sheet, point)):
+            break
         formula = _first(cell, 'f')
         if formula is None:
             value = sheet.value(point)
@@ -456,12 +479,12 @@ def _identity_at(package, sheet, point):
             if kind in {'inlineStr', 's', 'str'} and isinstance(value, str) and value.strip():
                 return value.strip()
             if kind in {'', 'n'} and plain_integer:
-                return _integer_identifier(package, cell, value)
+                return _integer_identifier(package, cell, value, style=style)
             break
         reference = _reference_at(package, sheet, cell)
         if reference is None:
             break
-        plain_integer = plain_integer and _plain_integer_format(package, cell)
+        plain_integer = plain_integer and _plain_integer_format(package, cell, style)
         sheet, point = reference
     return ''
 
@@ -636,7 +659,7 @@ def _numeric_requirement(package, sheet, point):
         end -= 1
     if end <= 15:
         return format(value, 'f'), '', ''
-    style = int(cell.getAttribute('s') or 0)
+    style = _effective_style(sheet, point)
     if not (0 <= style < len(package.number_formats) and package.number_formats[style] == 0):
         return raw, '', error + 'precision normalization requires literal General format'
     canonical = Context(prec=15, rounding=ROUND_DOWN).create_decimal(value)
@@ -654,7 +677,7 @@ def _numeric_requirement(package, sheet, point):
 
 def _requirement(package, sheet, point, type_label):
     cell = sheet.cells.get(point)
-    style = int(cell.getAttribute('s') or 0) if cell is not None else 0
+    style = _effective_style(sheet, point)
     font = package.style_fonts[style] if 0 <= style < len(package.style_fonts) else ''
     value = sheet.value(point)
     text = '' if value is None else str(value)
@@ -667,7 +690,7 @@ def _requirement(package, sheet, point, type_label):
     if type_label.strip().casefold() != 'diameter' or not text.lstrip().startswith('¡'):
         return text, origin, ''
     cell = sheet.cells[point]
-    style = int(cell.getAttribute('s') or 0)
+    style = _effective_style(sheet, point)
     if not 0 <= style < len(package.style_fonts) or package.style_fonts[style].casefold() != 'ims':
         return text, origin, ''
     kind = cell.getAttribute('t')
@@ -750,9 +773,17 @@ def _targets(package, sheet, header, columns):
         seen_char_cells.add(char_cell)
         raw_code = str(char).strip()
         numeric = char_cell not in formula_char_cells and sheet.cells[char_cell].getAttribute('t') in {'', 'n'}
-        code = _integer_identifier(package, sheet.cells[char_cell], char) if numeric else raw_code.upper()
+        key_style = _effective_style(sheet, char_cell)
+        code = _integer_identifier(package, sheet.cells[char_cell], char, style=key_style) if numeric else raw_code.upper()
         result, tooling = (sheet.value(points[role]) for role in ('results', 'tooling'))
         issues_for_row = []
+        if (not (0 <= key_style < len(package.number_formats)
+                 and package.number_formats[key_style] in {0, 1, 49})
+                or _conditional_display_issue(package, sheet, char_cell)):
+            key_issue = (f'UNVERIFIED_CHAR_NO_DISPLAY: {sheet.name}!{_address(char_cell)} '
+                         'characteristic formatting could conceal a suffix or duplicate key')
+            issues.append(key_issue)
+            issues_for_row.append(key_issue)
         if not code:
             code = f'{raw_code} (display unverified)'
             issues.append(
@@ -790,7 +821,7 @@ def _targets(package, sheet, header, columns):
                         f'UNVERIFIED_CHARACTERISTIC_VALUE_TYPE: {sheet.name}!{_address(point)} '
                         f'{role} is not a verified literal text/number'
                     )
-                style = int(field.getAttribute('s') or 0)
+                style = _effective_style(sheet, point)
                 if not (0 <= style < len(package.number_formats)
                         and package.number_formats[style] in {0, 49}):
                     issues_for_row.append(
@@ -838,7 +869,7 @@ def _discover(package, digest):
     for column in columns.values():
         point = sheet.bounds((row, column)).corner
         cell = sheet.cells[point]
-        style = int(cell.getAttribute('s') or 0)
+        style = _effective_style(sheet, point)
         if (_first(cell, 'f') is not None
                 or any(area.covers(point) for area in sheet.formula_ranges)
                 or not (0 <= style < len(package.number_formats) and package.number_formats[style] in {0, 49})
@@ -914,8 +945,40 @@ def _validate_writes(plan, form):
         raise ValueError('The draft plan cannot write to an unresolved or blocked Form 3')
     allowed = set()
     for target in form.targets:
-        if (target.issue or target.results_present or target.results_cell not in plan.writes
-                or (target.tooling_present and target.existing_tooling.strip().casefold() != 'cmm')):
+        if target.issue or target.results_present or target.results_cell not in plan.writes:
+            continue
+        prefix = "'" + form.sheet_name.replace("'", "''") + "'!"
+        text_rows = [row for row in plan.review_rows
+                     if row.get('Source kind') == 'Balloon text'
+                     and row.get('Destination') == prefix + target.results_cell]
+        if text_rows:
+            if len(text_rows) != 1:
+                continue
+            row = text_rows[0]
+            raw_rows = [entry for entry in plan.review_rows
+                        if entry.get('Status') == 'ANNOTATION'
+                        and entry.get('Source kind') == 'Balloon text'
+                        and entry.get('Source annotation') == row.get('Source annotation')]
+            trace_fields = ('Report', 'Report SHA256', 'Source annotation', 'Balloon label',
+                            'PDF page', 'Visual lines', 'Source column', 'Source value')
+            if not (row.get('Status') == 'TRANSFERRED_REVIEW_REQUIRED'
+                    and len(raw_rows) == 1
+                    and all(row.get(field) == raw_rows[0].get(field) for field in trace_fields)
+                    and row.get('Char No.') == target.char_no
+                    and row.get('Source column') == 'Balloon text'
+                    and type(row.get('Source annotation')) is int and row['Source annotation'] > 0
+                    and row.get('Balloon label') == '#BUB_' + target.char_no
+                    and row.get('Source value') == row.get('Value written') == plan.writes[target.results_cell]
+                    and row.get('Report SHA256') == plan.metadata.get('report_sha256')
+                    and row.get('Tooling destination') == prefix + target.tooling_cell
+                    and not row.get('CMM line')
+                    and target.tooling_cell not in plan.writes):
+                continue
+            # Report text establishes no tooling method: allow only this blank
+            # Result, with a matching trace, and preserve all existing Tooling.
+            allowed.add(target.results_cell)
+            continue
+        if target.tooling_present and target.existing_tooling.strip().casefold() != 'cmm':
             continue
         allowed.add(target.results_cell)
         if not target.tooling_present and plan.writes.get(target.tooling_cell) == 'CMM':
@@ -934,7 +997,7 @@ def _review_xml(plan, source_name):
     worksheet.setAttributeNS(_XMLNS, 'xmlns', _MAIN)
     cols = _add(worksheet, 'cols')
     for index, width in enumerate((24, 12, 32, 18, 60, 30, 12, 12, 14, 14, 18, 14, 52, 18, 28, 20, 12, 14, 24,
-                                   18, 18, 18, 12, 12, 18, 18, 48, 36), 1):
+                                   18, 18, 18, 12, 12, 18, 18, 48, 36, 20, 16, 16, 32), 1):
         col = _add(cols, 'col')
         col.setAttribute('min', str(index))
         col.setAttribute('max', str(index))
@@ -949,8 +1012,13 @@ def _review_xml(plan, source_name):
         (f'Rule — {metadata.get("rule", "")}',),
         (f'Identity — {metadata.get("identity", "")}',),
         (f'{metadata.get("status", "DRAFT")} — {metadata.get("summary", "")}',),
-        (('TEST ONLY — input-bound assumptions; A&M Quality confirmation is PENDING.',)
-         if metadata.get('test_only') == 'true' else ()), _REVIEW_HEADERS,
+        ((f"Coverage {metadata['coverage_status']} — {metadata['coverage_source_copied']}/{metadata['coverage_source_total']} source items copied; "
+          f"{metadata['coverage_target_written']}/{metadata['coverage_target_total']} measurement targets newly written; "
+          f"{metadata['coverage_target_existing']} existing populated, unverified. "
+          + ('TEST ONLY — Quality confirmation PENDING.' if metadata.get('test_only') == 'true' else ''),)
+         if metadata.get('coverage_status') else
+         (('TEST ONLY — input-bound assumptions; A&M Quality confirmation is PENDING.',)
+          if metadata.get('test_only') == 'true' else ())), _REVIEW_HEADERS,
     ]
     audit = list(plan.review_rows)
     existing_messages = {str(entry.get('Reason', '')) for entry in audit}

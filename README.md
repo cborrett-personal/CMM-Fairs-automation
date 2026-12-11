@@ -1,5 +1,7 @@
 # CMM to FAIR transfer
 
+Current scope also includes uniquely balloon-labelled report-text results. Coverage reporting counts every machine record, balloon-text payload and measurement target; a correct partial transfer is visibly **INCOMPLETE**. See the balloon-text trial below.
+
 Local, deterministic transfer of verified CMM measurements into a new draft Form 3 workbook. A&M retains review and sign-off.
 
 The [blank A&M FAIR workbook](templates/am-fair-form3.xlsx) is available for layout and compatibility tests. Inspectors supply a job-specific copy with the drawing characteristics filled in. The importer saves a new workbook with verified measurements in Form 3 Results. Public measurement fixtures use synthetic data.
@@ -154,3 +156,34 @@ python -m pytest -q tests/test_reporting_conventions.py tests/test_decision_reco
 ```
 
 Desktop selectors, Excel opening/recalculation/printing and operator review still need the manual Windows/macOS checks above. No completed-job pilot or production convention approval is claimed.
+
+## Balloon-text trial: AC36–AC42
+
+A single exact numeric balloon label with one supported payload can now copy its printed result into the unique Form 3 row. Supported text is a fixed decimal for explicit Distance/Diameter/Radius/Radii, a decimal with `°` for Angle, or a decimal with `Ra` for Surface/Surface Finish/Surface Roughness. The entire token is saved as text. It has status `TRANSFERRED_REVIEW_REQUIRED`, with independent requirement, unit and conformity assessment pending. This is a reported-value copy; the annotation supplies no machine nominal or tolerance.
+
+Blank Tooling stays blank and is flagged `TOOLING_NOT_VERIFIED`; existing methods/formulas stay unchanged. Machine-record transfers retain their existing tooling rules. Repeated labels/payloads, parent-to-letter assignments, competing machine/text evidence, negative signs, PASS and compound results remain in review. Annotation-backed exceptions show the available text source and candidate rows instead of implying that the PDF has no reading.
+
+From the repository root, generate synthetic inputs and run the same importer:
+
+```sh
+python -m tools.generate_balloon_text_demo --output-dir output/balloon-demo
+python -m am_cmm transfer --form3 output/balloon-demo/balloon-candidate.xlsx --report output/balloon-demo/balloon-report.pdf --output output/balloon-demo/draft-candidate.xlsx
+python -m am_cmm transfer --form3 output/balloon-demo/balloon-v512.xlsx --report output/balloon-demo/balloon-report.pdf --output output/balloon-demo/draft-v512.xlsx
+```
+
+Or select either synthetic XLSX and the PDF in the desktop window and click Transfer results/Open draft. No decision record is needed for these invented, explicitly unit-labelled inputs.
+
+| Check | Candidate Results / Tooling | v5.12-like Results / Tooling |
+| --- | --- | --- |
+| Existing machine rule | G17 `10.0042` / J17 `CMM` | F17 `10.0042` / I17 `CMM` |
+| Decimal text | G22 `6.4148` / J22 blank | F22 `6.4148` / I22 blank |
+| Angle text | G23 `25°` / J23 blank | F23 `25°` / I23 blank |
+| Roughness text | G24 `0.6430Ra` / J24 blank | F24 `0.6430Ra` / I24 blank |
+| Existing method preserved | G29 `2.0030` / J29 `Shadowgraph` | F29 `2.0030` / I29 `Shadowgraph` |
+| Radius / diameter text | G34 `0.3850`, G35 `4.0010`; Tooling blank | F34 `0.3850`, F35 `4.0010`; Tooling blank |
+
+Repeated instances and machine/text collisions stay blank. Numeric zero and the blank-display formula in rows 27/28 remain intact. CMM Review includes source kind, original annotation index, balloon label, page/visual lines, printed text and the discovered destination; it invents no CMM program line or Actual column.
+
+The demo reports **7 copied source items out of 20**, with **18 measurement targets: 7 newly written, 5 existing populated and 6 blank**; one note row is identified separately. Coverage remains **INCOMPLETE**. Retained existing values are unverified, not new transfers. Coverage counts source identities once even when multiple evidence rows refer to them. Quality/validation obligations remain separate from coverage status.
+
+Generate a second directory with `--actual 6.4210` and rerun against the original synthetic workbook; the saved G22/F22 follows the changed PDF token. Run `python -m pytest -q tests/test_balloon_text_transfer.py tests/test_annotation_policy.py tests/test_source_coverage.py` for saved-cell, ambiguity, blocker and count checks, then `python -m pytest -q` for the whole suite.
