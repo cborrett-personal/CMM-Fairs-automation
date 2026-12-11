@@ -60,6 +60,22 @@ This slice extends the same local importer, parser evidence, document checks and
 
 Synthetic example: Char 45 Distance `6.400 +0.050/-0.000`, CMM Distance Y nominal `6.400`, Actual `6.4148`, Deviation `+0.0148` transfers as text. Two readings for Char 46 remain blank. A negative Actual or a Deviation inconsistent with the printed Actual/nominal stays in review even if the dimension number matches.
 
+## AC20–AC25: nominal-only transfer with tolerance review
+
+20. **AC20 — Genuine omission.** A complete positive nominal without a tolerance is eligible for a separate nominal-only path. Permit an optional supported diameter symbol only for Diameter. Accept the supported fixed decimal notation, including leading decimal points. Type and requirement cells must have verified literal General/Text display and must not be controlled by a formula or array/shared-formula range. Unverified formatting can conceal a tolerance or change a value and therefore withholds that row. Do not extract an embedded number from notes, multiplicities, parentheses, equals signs, symbol strings or incomplete/unsupported tolerance expressions.
+21. **AC21 — Verified ownership and sign.** Keep every current document identity/unit/destination/type/axis/scalar/ambiguity/tooling check. Require exact nominal equality and, for this new path in both families, nonnegative Actual without minus-zero plus exact printed `Actual - Nominal = Deviation`. Never use report order, absolute value, Error fallback or report tolerances to infer a missing FAIR requirement.
+22. **AC22 — Explicit tolerance precedence.** A supplied FAIR tolerance must take the existing fully verified path. A conflict or unsupported explicit expression never falls back to nominal-only transfer. Preserve all existing fully toleranced behaviour.
+23. **AC23 — Written but requiring review.** Write printed Actual as text in field 9 and CMM in blank field 10. CMM Review status is `TRANSFERRED_REVIEW_REQUIRED`, reason `TOLERANCE_NOT_VERIFIED`. Record the original requirement, verified match/sign evidence, source limits as source evidence only, and the complete source/destination trace. Issue no FAIR WITHIN_LIMITS/OUT_OF_TOLERANCE verdict for this path and populate no sign-off field.
+24. **AC24 — Honest summaries and preservation.** Desktop, CLI and workbook summaries distinguish total written measurements, writes requiring tolerance review, unwritten targets and unmatched source records. Written-with-review targets are counted as written, with their outstanding review obligation separately visible. Preserve existing Result/Tooling entries, inputs and package parts under AC07/AC10. Global conflicts still produce zero writes.
+25. **AC25 — Saved-file proof.** Start with a failing normal-importer synthetic test. Reopen Results/Tooling and review status for both supported layouts, changed Actual, sign/nominal/type failures, duplicate instances, explicit tolerance conflict, existing zero/formula/tooling and malformed/identity/unit blockers. Preserve current fully toleranced transfers. Replay private TEST ONLY inputs locally, account for every source record and FAIR target, and retain all private files and audit evidence outside GitHub.
+
+## Ownership delivery sequence
+
+- Complete private before/after ownership ledgers for every FAIR target, machine record and typed annotation; classify missing instance links and measurement semantics separately from software gaps.
+- Deliver AC20–AC25 in a separate draft PR from the single-distance branch.
+- Then address confidently specified scalar coverage and the optional desktop decision-record workflow in separate reviewable increments. Each increment gets synthetic regressions, normal-importer saved-workbook verification and independent review.
+- Unknown instance mapping, source-column meaning, signed-distance conventions and unverified requirement glyphs remain review cases until A&M supplies evidence. Never promote a typed note to a machine Actual or use completed historical answers to choose a destination.
+
 ## Quality decisions and later pilot
 
 Confirm the current master and identity/missing-ID policy; approve type/source-column/sign and repeated-instance conventions; approve review/OOT presentation and pilot thresholds. Unapproved conventions stay review-only.

@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 
-RULE = "diameter-distance-actual-mm-v3"
+RULE = "scalar-actual-mm-v4"
 _NUMBER = r"\d+(?:\.\d+)?"
 _DECIMAL = re.compile(r"[+-]?\d+(?:\.\d+)?\Z")
 _DISTANCE_NUMBER = r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
@@ -25,6 +25,7 @@ class TransferOutcome:
     out_of_tolerance: int = 0
     unmatched_source_count: int = 0
     verified_held_count: int = 0
+    tolerance_review_count: int = 0
 
 
 def diameter_requirement(text):
@@ -58,6 +59,18 @@ def distance_requirement(text):
     if unilateral:
         nom = Decimal(unilateral["nom"])
         return (nom, Decimal(unilateral["lower"]).copy_negate(), Decimal(unilateral["upper"])) if nom > 0 else None
+    return None
+
+
+def plain_nominal(text, kind):
+    """Only an entire nominal: malformed/annotated tolerances never fall back."""
+    if kind not in {"diameter", "distance"}:
+        return None
+    symbol = r"[Ø⌀]?\s*" if kind == "diameter" else ""
+    match = re.fullmatch(symbol + rf"(?P<nom>{_DISTANCE_NUMBER})", text.strip())
+    if match:
+        value = Decimal(match["nom"])
+        return value if value > 0 else None
     return None
 
 
@@ -136,7 +149,7 @@ def plan_transfer(form, report, *, quality_decision=None):
         label = re.fullmatch(r"#?BUB_([0-9]+[A-Za-z]?)", annotation.balloon_label)
         if label and annotation.text.strip() != annotation.balloon_label:
             annotated_keys.add(label[1].upper())
-    transferred = unresolved = existing = oot = verified_held = 0
+    transferred = unresolved = existing = oot = verified_held = tolerance_review = 0
     for target in form.targets:
         matches = by_dim.get(target.char_no, [])
         used.update(i for i, _ in matches)
@@ -167,36 +180,45 @@ def plan_transfer(form, report, *, quality_decision=None):
         elif target.tooling_present and target.existing_tooling.strip().casefold() != "cmm":
             reason = "TOOLING_CONFLICT: existing Tooling is not CMM"
         bounds = (distance_requirement if kind == "distance" else diameter_requirement)(target.requirement)
-        if not reason and bounds is None:
+        nominal_without_tolerance = plain_nominal(target.requirement, kind) if bounds is None else None
+        nominal_only = nominal_without_tolerance is not None
+        if not reason and bounds is None and not nominal_only:
             reason = f"UNSUPPORTED_REQUIREMENT: complete positive {kind} nominal/tolerance could not be verified"
         evidence = ""
         if not reason:
-            nominal, lower, upper = bounds
+            nominal, lower, upper = bounds if bounds is not None else (nominal_without_tolerance, None, None)
             source_nominal, source_lower, source_upper = (
-                _decimal(token, distance=kind == "distance") for token in (rec.nominal, rec.lower, rec.upper)
+                _decimal(token, distance=kind == "distance" or nominal_only) for token in (rec.nominal, rec.lower, rec.upper)
             )
-            source_actual = _decimal(rec.actual, distance=kind == "distance")
+            source_actual = _decimal(rec.actual, distance=kind == "distance" or nominal_only)
             if source_nominal != nominal:
                 reason = "NOMINAL_CONFLICT: source and Form 3 nominal differ or are missing"
-            elif source_lower != lower or source_upper != upper:
+            elif not nominal_only and (source_lower != lower or source_upper != upper):
                 reason = "TOLERANCE_CONFLICT: source and Form 3 bounds differ or are missing"
             elif source_actual is None:
                 reason = "ACTUAL_MISSING_OR_INVALID: Error is never substituted"
-            elif kind == "distance" and not _distance_sign_verified(rec, source_actual, source_nominal):
-                reason = "DISTANCE_SIGN_UNVERIFIED: require nonnegative Actual and exact printed Actual - Nominal = Deviation; no sign conversion"
+            elif (kind == "distance" or nominal_only) and not _distance_sign_verified(rec, source_actual, source_nominal):
+                reason = f"{kind.upper()}_SIGN_UNVERIFIED: require nonnegative Actual and exact printed Actual - Nominal = Deviation; no sign conversion"
             else:
                 actual = source_actual
-                if kind == "distance":
+                if nominal_only:
+                    out = False
+                elif kind == "distance":
                     # The verified printed difference avoids rounding a limit
                     # when a small tolerance is added to a large nominal.
                     deviation = _decimal(rec.deviation, distance=True)
                     out = deviation < lower or deviation > upper
                 else:
                     out = actual < nominal + lower or actual > nominal + upper
-                status = "OUT_OF_TOLERANCE" if out else "WITHIN_LIMITS"
-                evidence = (f"LOCAL_{kind.upper()}_VERIFIED: Dim/Char, {kind.title()}, scalar Actual; "
-                            f"nominal {rec.nominal}; lower {rec.lower}; upper {rec.upper}; {status}")
-                if kind == "distance":
+                status = "TOLERANCE_NOT_VERIFIED" if nominal_only else ("OUT_OF_TOLERANCE" if out else "WITHIN_LIMITS")
+                if nominal_only:
+                    evidence = (f"LOCAL_NOMINAL_MATCH_VERIFIED: Dim/Char, {kind.title()}, scalar Actual; "
+                                f"nominal {rec.nominal}; FAIR requirement {target.requirement!r}; TOLERANCE_NOT_VERIFIED; "
+                                f"no FAIR conformity assessment; source limits lower {rec.lower}, upper {rec.upper} are evidence only")
+                else:
+                    evidence = (f"LOCAL_{kind.upper()}_VERIFIED: Dim/Char, {kind.title()}, scalar Actual; "
+                                f"nominal {rec.nominal}; lower {rec.lower}; upper {rec.upper}; {status}")
+                if kind == "distance" or nominal_only:
                     evidence += f"; SIGN_VERIFIED: nonnegative Actual; printed Deviation {rec.deviation} equals Actual - Nominal"
                 if issues:
                     unresolved += 1
@@ -208,8 +230,9 @@ def plan_transfer(form, report, *, quality_decision=None):
                     if not target.tooling_present:
                         writes[target.tooling_cell] = "CMM"
                     transferred += 1
+                    tolerance_review += int(nominal_only)
                     oot += int(out)
-                    rows.append(_review(form, report, target=target, rec=rec, status="TRANSFERRED",
+                    rows.append(_review(form, report, target=target, rec=rec, status="TRANSFERRED_REVIEW_REQUIRED" if nominal_only else "TRANSFERRED",
                                         reason=status, value=rec.actual, evidence=evidence + "; document identity and units verified"))
         if reason:
             unresolved += 1
@@ -254,12 +277,15 @@ def plan_transfer(form, report, *, quality_decision=None):
     )
     if verified_held:
         summary += f"; {verified_held} locally verified measurement candidates held pending Quality"
+    if tolerance_review:
+        summary += f"; {tolerance_review} transferred with tolerance unverified"
     metadata = {
         "report": report.source, "report_sha256": report.sha256, "workbook_sha256": form.sha256,
         "rule": RULE, "identity": "BLOCKED" if issues else "MATCHED (see warnings)",
         "status": "BLOCKED" if issues else "DRAFT", "summary": summary,
         "transferred": str(transferred), "held": str(unresolved), "existing": str(existing), "oot": str(oot),
         "unmatched_sources": str(unmatched_count), "verified_held": str(verified_held),
+        "tolerance_review": str(tolerance_review),
     }
     notes = [f"{len(annotations)} report annotations retained in CMM Review; none written as machine Actual values"] if annotations else []
     return DraftPlan(form.sheet_path, form.sheet_name, writes, tuple(rows), metadata, tuple(unmatched + issues + warnings + notes))
@@ -293,4 +319,5 @@ def transfer(form3_path, pdf_path, output_path, *, quality_decision=None):
         out_of_tolerance=int(plan.metadata["oot"]),
         unmatched_source_count=int(plan.metadata["unmatched_sources"]),
         verified_held_count=int(plan.metadata["verified_held"]),
+        tolerance_review_count=int(plan.metadata["tolerance_review"]),
     )
