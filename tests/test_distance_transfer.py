@@ -299,17 +299,17 @@ def test_distance_preserves_existing_results_and_tooling(tmp_path, result, tooli
         assert evidence["Status"] == status
 
 
-def test_distance_repeated_element_cannot_authorize_unique_dim_write(tmp_path):
+def test_distance_unique_dim_can_reuse_element_from_another_dim(tmp_path):
     outcome, output = _run_distance_case(
         tmp_path, fields={"element": "5", "characteristic": "Distance"}
     )
 
-    assert outcome.transferred == 1
+    assert outcome.transferred == 2
     with closing(load_workbook(output)) as draft:
         form = draft["AS9102 Form 3"]
-        assert form["G22"].value is form["J22"].value is None
+        assert form["G22"].value == "6.4148" and form["J22"].value == "CMM"
         evidence, = [row for row in _review_rows(draft) if str(row["Char No."]) == "45"]
-        assert "REPEATED_ELEMENT" in evidence["Reason"]
+        assert evidence["Status"] == "TRANSFERRED"
         assert str(evidence["CMM line"]) == "260"
 
 

@@ -442,10 +442,9 @@ def test_verified_actual_transfers_with_inclusive_tolerance_evidence(
         ({"record_overrides": {0: {"upper": "+0.011"}}}, "tolerance", False),
         ({"header_overrides": {"units": "in"}}, "unit", True),
         ({"record_overrides": {0: {"actual": "", "error": "10.0042"}}}, "actual", False),
-        ({"record_overrides": {0: {"element": "2"}}}, "element", False),
         ({"record_overrides": {0: {"dim": "", "line": "12", "element": "12"}}}, "no_cmm_record", False),
     ],
-    ids=("type", "nominal", "tolerance", "units", "error-is-not-actual", "duplicate-element", "missing-dim"),
+    ids=("type", "nominal", "tolerance", "units", "error-is-not-actual", "missing-dim"),
 )
 def test_unverified_measurement_leaves_result_and_tooling_blank(
     tmp_path, report_edit, reason_fragment, global_block

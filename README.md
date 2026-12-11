@@ -4,7 +4,7 @@ Local, deterministic transfer of verified CMM measurements into a new draft Form
 
 The [blank A&M FAIR workbook](templates/am-fair-form3.xlsx) is available for layout and compatibility tests. Inspectors supply a job-specific copy with the drawing characteristics filled in. The importer saves a new workbook with verified measurements in Form 3 Results. Public measurement fixtures use synthetic data.
 
-This is a source-run tool for verified diameters and uniquely matched single distances. The AC12–AC15 slice adds the supplied blank template and GEOPAK repeat-mode report layout to PR1's baseline; AC16–AC19 adds the conservative Distance rule below. It does not approve a FAIR. Read the [specification and numbered acceptance criteria](docs/spec.md), [original delivery plan](docs/delivery-plan.md), [AC12–AC15 plan](docs/ac12-15-plan.md) and [single-distance plan](docs/superpowers/plans/2026-12-11-single-distance.md).
+This is a source-run tool for verified diameters, single distances and scalar radii. The AC12–AC15 slice adds the supplied blank template and GEOPAK repeat-mode report layout to PR1's baseline; AC16–AC19 adds the conservative Distance rule below. It does not approve a FAIR. Read the [specification and numbered acceptance criteria](docs/spec.md), [original delivery plan](docs/delivery-plan.md), [AC12–AC15 plan](docs/ac12-15-plan.md) and [single-distance plan](docs/superpowers/plans/2026-12-11-single-distance.md).
 
 ## Install for the synthetic trial
 
@@ -106,7 +106,7 @@ python -m am_cmm transfer --form3 output/distance-demo/distance-candidate.xlsx -
 
 The synthetic candidate journey keeps the original diameter in G17/J17 and adds Char 45's Actual `6.4148` as text in G22 with CMM in J22. The two Char 46 candidates leave G23/J23 blank. Existing text, zero and blank-display formula entries remain unchanged. See CMM Review for each source page, CMM line, Actual value and resolved destination. Generate a second directory with `--actual 6.4210` and rerun against the same source workbook to verify that the saved result follows the changed Actual.
 
-Only an explicit Distance family is supported: generic Distance or a single X/Y/Z axis. Axis-specific workbook types require that exact source axis. A strictly positive nominal must match without sign conversion, Actual must have no minus sign, and the printed Deviation must equal Actual minus nominal exactly. Missing/inconsistent/rounded Deviation, negative zero, negative nominal/Actual, compound requirements and repeated readings stay in review. This sign check applies only to Distance; the diameter rule is preserved. No value is taken from Error.
+Only an explicit Distance family is supported: generic Distance or a single X/Y/Z axis. Axis-specific workbook types require that exact source axis. A strictly positive nominal must match without sign conversion, Actual must have no minus sign, and the printed Deviation must equal Actual minus nominal exactly. Missing/inconsistent/rounded Deviation, negative zero, negative nominal/Actual, compound requirements and repeated readings stay in review. This sign check applies to Distance, Radius and nominal-only Diameter. Fully toleranced Diameter retains its established eligibility rule. No value is taken from Error.
 
 ## Nominal-only measurements
 
@@ -119,3 +119,11 @@ python -m am_cmm transfer --form3 output/nominal-demo/nominal-candidate.xlsx --r
 ```
 
 The candidate draft saves G17=`10.0042` and G22=`6.4148` as text, with CMM in J17/J22 and two outstanding tolerance-review obligations. The two repeated characteristics remain blank; existing entries remain unchanged. The v5.12-like input uses F17/F22 and I17/I22. Generate another directory using `--actual 6.4210` to prove the saved value follows its source.
+
+## Explicit scalar evidence
+
+Scalar `Radius` reports can match a FAIR `Radius`/`Radii` designator with a complete positive `R` requirement, using the same nominal/sign and tolerance-review rules. Limits, spherical radii, multiplicities and notes are not silently reduced to a number.
+
+Distinct printed Dim records may legitimately reuse a geometric element. Ambiguity checks operate within a Dim, and every record must still resolve to one destination. A suffixed target can associate using an exact complete element name plus matching numeric Dim base; source order, numeric suffixes and matching counts never establish A/B identity. CMM Review retains the original source index, Dim and element name.
+
+For literal General-format numeric requirements only, a serialization artifact may be canonicalized by truncating to 15 significant decimal digits toward zero **only when the raw and canonical values have the identical finite normal binary64 representation**. Raw and canonical tokens and the rule remain in Review; input cells, identifiers, text requirements and printed CMM values are never rounded. Material precision differences and unverified formats remain unresolved. This bounded importer policy is informed by [Microsoft's Excel precision documentation](https://support.microsoft.com/en-us/excel/change-formula-recalculation-iteration-or-precision-in-excel); it does not enable workbook-wide precision-as-displayed.
