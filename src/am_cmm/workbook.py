@@ -648,6 +648,23 @@ def _targets(package, sheet, header, columns):
             issues_for_row.append('AMBIGUOUS_FORM3_ROW: a Result or Tooling merge crosses another numbered field')
         if any(area.covers(points[role]) for area in sheet.formula_ranges for role in ('results', 'tooling')):
             issues_for_row.append('FORMULA_DESTINATION: an existing formula controls a destination')
+        for role in ('type', 'requirement'):
+            point = points[role]
+            field = sheet.cells.get(point)
+            if (_first(field, 'f') is not None
+                    or any(area.covers(point) for area in sheet.formula_ranges)):
+                issues_for_row.append(
+                    f'FORMULA_CHARACTERISTIC_FIELD: {sheet.name}!{_address(point)} '
+                    f'has a formula-controlled {role}; cached values cannot establish the requirement'
+                )
+            if field is not None:
+                style = int(field.getAttribute('s') or 0)
+                if not (0 <= style < len(package.number_formats)
+                        and package.number_formats[style] in {0, 49}):
+                    issues_for_row.append(
+                        f'UNVERIFIED_REQUIREMENT_FORMAT: {sheet.name}!{_address(point)} '
+                        f'{role} display is not verified as literal General/Text; formatting may change its meaning'
+                    )
         type_label = str(sheet.value(points['type']) or '')
         requirement, requirement_evidence = _requirement(package, sheet, points['requirement'], type_label)
         targets.append(Target(

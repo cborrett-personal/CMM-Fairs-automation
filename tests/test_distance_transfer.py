@@ -210,7 +210,7 @@ def test_uncertain_distance_sign_or_specification_withholds_both_cells(tmp_path,
 
 
 @pytest.mark.parametrize("requirement", [
-    "Ø6.400 +0.050/-0.000", "2X 6.400 +0.050/-0.000", "6.400", "6.400 +0.050",
+    "Ø6.400 +0.050/-0.000", "2X 6.400 +0.050/-0.000", "6.400 +0.050",
     "check 6.400 +0.050/-0.000", "6.400 +0.050/-0.000 REF", "6.400 to 6.450",
 ])
 def test_partial_or_annotated_distance_requirement_cannot_authorize_write(tmp_path, requirement):

@@ -107,3 +107,15 @@ python -m am_cmm transfer --form3 output/distance-demo/distance-candidate.xlsx -
 The synthetic candidate journey keeps the original diameter in G17/J17 and adds Char 45's Actual `6.4148` as text in G22 with CMM in J22. The two Char 46 candidates leave G23/J23 blank. Existing text, zero and blank-display formula entries remain unchanged. See CMM Review for each source page, CMM line, Actual value and resolved destination. Generate a second directory with `--actual 6.4210` and rerun against the same source workbook to verify that the saved result follows the changed Actual.
 
 Only an explicit Distance family is supported: generic Distance or a single X/Y/Z axis. Axis-specific workbook types require that exact source axis. A strictly positive nominal must match without sign conversion, Actual must have no minus sign, and the printed Deviation must equal Actual minus nominal exactly. Missing/inconsistent/rounded Deviation, negative zero, negative nominal/Actual, compound requirements and repeated readings stay in review. This sign check applies only to Distance; the diameter rule is preserved. No value is taken from Error.
+
+## Nominal-only measurements
+
+An exact plain nominal can transfer after the normal identity, units, ownership, type and sign checks even when the FAIR row contains no tolerance. Such writes have status `TRANSFERRED_REVIEW_REQUIRED` and reason `TOLERANCE_NOT_VERIFIED` in CMM Review. They receive no FAIR conformity verdict. Explicit or malformed tolerance expressions never fall back to this rule. Written values requiring tolerance review are counted separately from unwritten targets.
+
+Try synthetic inputs with `python tools/generate_nominal_demo.py --output-dir output/nominal-demo`, then:
+
+```sh
+python -m am_cmm transfer --form3 output/nominal-demo/nominal-candidate.xlsx --report output/nominal-demo/nominal.pdf --output output/nominal-demo/draft.xlsx
+```
+
+The candidate draft saves G17=`10.0042` and G22=`6.4148` as text, with CMM in J17/J22 and two outstanding tolerance-review obligations. The two repeated characteristics remain blank; existing entries remain unchanged. The v5.12-like input uses F17/F22 and I17/I22. Generate another directory using `--actual 6.4210` to prove the saved value follows its source.
