@@ -29,3 +29,23 @@ def test_unverified_display_or_formula_range_withholds_the_affected_measurement(
     assert form['G17'].value=='10.0042'
     assert any(('UNVERIFIED_REQUIREMENT_FORMAT' in str(row) or 'FORMULA_CHARACTERISTIC_FIELD' in str(row))for row in book['CMM Review'].values)
     book.close()
+
+
+@pytest.mark.parametrize('conditional',[False,True])
+def test_unverified_displayed_result_heading_blocks_all_measurement_writes(tmp_path,conditional):
+    def edit(_book,form):
+        code='0;0;0;"10. Designed / Qualified Tooling"'
+        if conditional:
+            from openpyxl.formatting.rule import Rule
+            from openpyxl.styles.differential import DifferentialStyle
+            from openpyxl.styles.numbers import NumberFormat
+            form.conditional_formatting.add('G16',Rule(type='expression',formula=['TRUE'],dxf=DifferentialStyle(numFmt=NumberFormat(numFmtId=190,formatCode=code))))
+        else:form['G16'].number_format=code
+    source=make_distance_workbook(tmp_path/'job.xlsx',mutate=edit)
+    pdf=make_distance_pdf(tmp_path/'report.pdf')
+    outcome=transfer(source,pdf,tmp_path/'draft.xlsx')
+    assert outcome.transferred==0 and outcome.blocked
+    book=load_workbook(outcome.output_path);s=book['AS9102 Form 3']
+    assert all(s[c].value is None for c in ('G17','J17','G22','J22'))
+    assert any('UNVERIFIED_FORM3_HEADINGS' in str(row)for row in book['CMM Review'].values)
+    book.close()

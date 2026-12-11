@@ -3,13 +3,15 @@
 from collections import Counter, defaultdict
 from copy import copy
 from dataclasses import dataclass, replace
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation, ROUND_DOWN
 from hashlib import sha256
 from io import BytesIO
 import os
+import math
 from pathlib import Path
 import posixpath
 import re
+import struct
 from tempfile import NamedTemporaryFile
 from xml.dom import Node, minidom
 from xml.parsers.expat import ExpatError
@@ -69,6 +71,7 @@ _REVIEW_HEADERS = (
     'Status', 'Char No.', 'Destination', 'Value written', 'Reason', 'Report', 'PDF page',
     'CMM line', 'Visual lines', 'Source column', 'Source value', 'Element No.',
     'Validation', 'Rule', 'Report SHA256', 'Existing value',
+    'Source record', 'CMM Dim No.', 'Element name',
 )
 
 
@@ -210,6 +213,26 @@ class _Sheet:
         self.cells = {}
         self.merges = [_range(node.getAttribute('ref')) for node in _elements(_first(root, 'mergeCells') or root, 'mergeCell')]
         self.formula_ranges = []
+        self.conditional_formats = []
+        for rule_set in root.getElementsByTagNameNS('*', 'conditionalFormatting'):
+            refs = rule_set.getAttribute('sqref') or ' '.join(
+                _text(node) for node in rule_set.getElementsByTagNameNS('*', 'sqref')
+            )
+            areas = []
+            try:
+                if not refs:
+                    raise ValueError('Unverified conditional range')
+                for ref in refs.upper().replace('$', '').split():
+                    if re.fullmatch(r'[A-Z]+:[A-Z]+', ref):
+                        left, right = ref.split(':')
+                        ref = f'{left}1:{right}1048576'
+                    elif re.fullmatch(r'[0-9]+:[0-9]+', ref):
+                        first, last = ref.split(':')
+                        ref = f'A{first}:XFD{last}'
+                    areas.append(_range(ref))
+            except ValueError:
+                areas = None  # Unknown scope cannot establish a literal display.
+            self.conditional_formats.append((areas, rule_set))
         for row in _elements(self.data, 'row'):
             index = int(row.getAttribute('r'))
             if index in self.rows or not 1 <= index <= 1_048_576:
@@ -301,6 +324,7 @@ class _Package:
         self.number_formats = [0]
         self.style_fonts = ['']
         self.rich_strings = set()
+        self.dxf_display_changes = []
         for rel in relationships:
             kind = rel.getAttribute('Type')
             if kind == f'{_DOC_REL}/sharedStrings':
@@ -310,10 +334,30 @@ class _Package:
                 self.rich_strings = {index for index, entry in enumerate(entries) if _first(entry, 'r') is not None}
             elif kind == f'{_DOC_REL}/styles':
                 node = _document(archive, _related_path(_WORKBOOK, rel), _MAIN, 'styleSheet')
+                dxfs = _first(node, 'dxfs')
+                if dxfs is not None:
+                    self.dxf_display_changes = [
+                        _first(dxf, 'numFmt') is not None
+                        or _first(_first(dxf, 'font'), 'name') is not None
+                        for dxf in _elements(dxfs, 'dxf')
+                    ]
                 xfs = _first(node, 'cellXfs')
                 if xfs is not None:
                     styles = _elements(xfs, 'xf')
-                    self.number_formats = [int(xf.getAttribute('numFmtId') or 0) for xf in styles]
+                    base_node = _first(node, 'cellStyleXfs')
+                    base_formats = [int(xf.getAttribute('numFmtId') or 0)
+                                    for xf in _elements(base_node, 'xf')] if base_node is not None else [0]
+                    self.number_formats = []
+                    for xf in styles:
+                        own = int(xf.getAttribute('numFmtId') or 0)
+                        base_index = int(xf.getAttribute('xfId') or 0)
+                        base = base_formats[base_index] if 0 <= base_index < len(base_formats) else -1
+                        if xf.getAttribute('applyNumberFormat').casefold() in {'0', 'false'}:
+                            self.number_formats.append(own if own == base else -1)
+                        else:
+                            # Do not call a format literal when its inherited
+                            # number-format semantics have not been verified.
+                            self.number_formats.append(own if base in {0, 49} else -1)
                     fonts_node = _first(node, 'fonts')
                     fonts = _elements(fonts_node, 'font') if fonts_node is not None else []
                     names = [name.getAttribute('val') if (name := _first(font, 'name')) is not None else ''
@@ -540,20 +584,88 @@ def _read_metadata(package, sheet, header):
     return identities, units, issues
 
 
+def _conditional_display_issue(package, sheet, point):
+    for areas, rules in sheet.conditional_formats:
+        if areas is None:
+            return True
+        if not any(area.covers(point) for area in areas):
+            continue
+        if rules.namespaceURI != _MAIN:
+            return True
+        for rule in _elements(rules, 'cfRule'):
+            if rule.getElementsByTagNameNS('*', 'numFmt'):
+                return True
+            if rule.hasAttribute('dxfId'):
+                index = rule.getAttribute('dxfId')
+                if not re.fullmatch(r'[0-9]+', index) or int(index) >= len(package.dxf_display_changes):
+                    return True
+                if package.dxf_display_changes[int(index)]:
+                    return True
+    return False
+
+
+def _numeric_requirement(package, sheet, point):
+    cell = sheet.cells.get(point)
+    if cell is None or cell.getAttribute('t') not in {'', 'n'} or _first(cell, 'f') is not None:
+        return None
+    raw = _text(_first(cell, 'v'))
+    if not raw:
+        return None
+    error = f'UNVERIFIED_NUMERIC_REQUIREMENT: {sheet.name}!{_address(point)} '
+    if not _EXCEL_NUMBER.fullmatch(raw):
+        return raw, '', error + 'is not a supported numeric token'
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, ValueError):
+        return raw, '', error + 'has an unsupported numeric exponent or representation'
+    if (not value.is_finite() or value.copy_abs() > Decimal('1.79769313486232e308')
+            or (value and value.copy_abs() < Decimal('2.2250738585072e-308'))):
+        return raw, '', error + 'is outside the verified Excel numeric range'
+    binary = float(value)
+    if not math.isfinite(binary) or (value and abs(binary) < 2.2250738585072014e-308):
+        return raw, '', error + 'has no verified finite normal binary64 representation'
+    if value.is_zero():
+        return '0', '', ''  # Never expand a scaled zero; scalar nominals must be positive.
+    digits = value.as_tuple().digits
+    end = len(digits)
+    while end > 1 and digits[end - 1] == 0:
+        end -= 1
+    if end <= 15:
+        return format(value, 'f'), '', ''
+    style = int(cell.getAttribute('s') or 0)
+    if not (0 <= style < len(package.number_formats) and package.number_formats[style] == 0):
+        return raw, '', error + 'precision normalization requires literal General format'
+    canonical = Context(prec=15, rounding=ROUND_DOWN).create_decimal(value)
+    # Binary conversion is solely a representation-equivalence guard. Measured
+    # values and all specification arithmetic remain exact Decimal/string data.
+    if struct.pack('!d', binary) != struct.pack('!d', float(canonical)):
+        return raw, '', error + 'exceeds verified precision and is not an identical binary64 serialization artifact'
+    text = format(canonical, 'f')
+    if '.' in text:
+        text = text.rstrip('0').rstrip('.')
+    evidence = (f'NUMERIC_SERIALIZATION_CANONICALIZED: {sheet.name}!{_address(point)} raw {raw!r} '
+                f'to {text!r}; truncate-15-significant-digits-toward-zero with identical finite binary64; input unchanged')
+    return text, evidence, ''
+
+
 def _requirement(package, sheet, point, type_label):
-    text = str(sheet.value(point) or '')
+    numeric = _numeric_requirement(package, sheet, point)
+    if numeric is not None:
+        return numeric
+    value = sheet.value(point)
+    text = '' if value is None else str(value)
     if type_label.strip().casefold() != 'diameter' or not text.lstrip().startswith('¡'):
-        return text, ''
+        return text, '', ''
     cell = sheet.cells[point]
     style = int(cell.getAttribute('s') or 0)
     if not 0 <= style < len(package.style_fonts) or package.style_fonts[style].casefold() != 'ims':
-        return text, ''
+        return text, '', ''
     kind = cell.getAttribute('t')
     if ((kind == 's' and int(_text(_first(cell, 'v'))) in package.rich_strings)
             or (kind == 'inlineStr' and _first(_first(cell, 'is'), 'r') is not None)):
-        return text, ''
+        return text, '', ''
     evidence = f'{sheet.name}!{_address(point)} uses the IMS diameter glyph {text!r}'
-    return text.replace('¡', 'Ø', 1), evidence
+    return text.replace('¡', 'Ø', 1), evidence, ''
 
 
 def _find_header(sheets):
@@ -657,7 +769,17 @@ def _targets(package, sheet, header, columns):
                     f'FORMULA_CHARACTERISTIC_FIELD: {sheet.name}!{_address(point)} '
                     f'has a formula-controlled {role}; cached values cannot establish the requirement'
                 )
+            if _conditional_display_issue(package, sheet, point):
+                issues_for_row.append(
+                    f'CONDITIONAL_REQUIREMENT_FORMAT: {sheet.name}!{_address(point)} '
+                    f'conditional formatting can change the displayed {role}; literal meaning is unverified'
+                )
             if field is not None:
+                if field.getAttribute('t') not in {'', 'n', 'inlineStr', 's', 'str'}:
+                    issues_for_row.append(
+                        f'UNVERIFIED_CHARACTERISTIC_VALUE_TYPE: {sheet.name}!{_address(point)} '
+                        f'{role} is not a verified literal text/number'
+                    )
                 style = int(field.getAttribute('s') or 0)
                 if not (0 <= style < len(package.number_formats)
                         and package.number_formats[style] in {0, 49}):
@@ -666,7 +788,9 @@ def _targets(package, sheet, header, columns):
                         f'{role} display is not verified as literal General/Text; formatting may change its meaning'
                     )
         type_label = str(sheet.value(points['type']) or '')
-        requirement, requirement_evidence = _requirement(package, sheet, points['requirement'], type_label)
+        requirement, requirement_evidence, requirement_issue = _requirement(package, sheet, points['requirement'], type_label)
+        if requirement_issue:
+            issues_for_row.append(requirement_issue)
         targets.append(Target(
             code, type_label, requirement,
             _address(points['results']), _address(points['tooling']), result, result is not None,
@@ -699,6 +823,17 @@ def _discover(package, digest):
     if header is None:
         return Form3('', '', (), {}, '', (heading_issue,), (), digest)
     sheet, row, columns = header
+    for column in columns.values():
+        point = sheet.bounds((row, column)).corner
+        cell = sheet.cells[point]
+        style = int(cell.getAttribute('s') or 0)
+        if (_first(cell, 'f') is not None
+                or any(area.covers(point) for area in sheet.formula_ranges)
+                or not (0 <= style < len(package.number_formats) and package.number_formats[style] in {0, 49})
+                or _conditional_display_issue(package, sheet, point)):
+            issue = (f'UNVERIFIED_FORM3_HEADINGS: {sheet.name}!{_address(point)} '
+                     'display/formula provenance cannot establish one verified destination layout')
+            return Form3(sheet.name, '', (), {}, '', (issue,), (), digest)
     identities, units, issues = _read_metadata(package, sheet, row)
     targets, destination_issues = _targets(package, sheet, row, columns)
     return Form3(sheet.name, '' if destination_issues else sheet.path, targets, identities, units,
@@ -786,7 +921,7 @@ def _review_xml(plan, source_name):
     worksheet = doc.documentElement
     worksheet.setAttributeNS(_XMLNS, 'xmlns', _MAIN)
     cols = _add(worksheet, 'cols')
-    for index, width in enumerate((24, 12, 32, 18, 60, 30, 12, 12, 14, 14, 18, 14, 52, 18, 28, 20), 1):
+    for index, width in enumerate((24, 12, 32, 18, 60, 30, 12, 12, 14, 14, 18, 14, 52, 18, 28, 20, 12, 14, 24), 1):
         col = _add(cols, 'col')
         col.setAttribute('min', str(index))
         col.setAttribute('max', str(index))

@@ -315,12 +315,13 @@ def test_existing_results_and_tooling_remain_authoritative(tmp_path, result, too
         assert _evidence(book, char)["Status"] == status
 
 
-def test_nominal_duplicate_source_and_repeated_element_keep_both_cells_blank(tmp_path):
+def test_nominal_unique_dim_can_reuse_element_from_another_dim(tmp_path):
     outcome, char, row = _run_case(tmp_path, fields={"element": "5", "characteristic": "Distance"})
-    assert outcome.transferred == outcome.tolerance_review_count == 1
+    assert outcome.transferred == outcome.tolerance_review_count == 2
     with closing(load_workbook(outcome.output_path)) as book:
-        assert book["AS9102 Form 3"][f"G{row}"].value is book["AS9102 Form 3"][f"J{row}"].value is None
-        assert "REPEATED_ELEMENT" in _evidence(book, char)["Reason"]
+        assert book["AS9102 Form 3"][f"G{row}"].value == "6.4148"
+        assert book["AS9102 Form 3"][f"J{row}"].value == "CMM"
+        assert _evidence(book, char)["Status"] == "TRANSFERRED_REVIEW_REQUIRED"
 
 
 def test_duplicate_nominal_source_is_not_collapsed_to_one_candidate(tmp_path):
