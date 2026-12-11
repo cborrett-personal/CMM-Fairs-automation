@@ -4,7 +4,7 @@ Local, deterministic transfer of verified CMM measurements into a new draft Form
 
 The [blank A&M FAIR workbook](templates/am-fair-form3.xlsx) is available for layout and compatibility tests. Inspectors supply a job-specific copy with the drawing characteristics filled in. The importer saves a new workbook with verified measurements in Form 3 Results. Public measurement fixtures use synthetic data.
 
-PR1 is a source-run, diameter-only slice for review. It does not establish compatibility with A&M's current master, and it does not approve a FAIR. Read the [MVP specification and numbered acceptance criteria](docs/spec.md) and [delivery plan](docs/delivery-plan.md).
+This is a source-run, diameter-only tool for review. The AC12–AC15 slice adds the supplied blank template and GEOPAK repeat-mode report layout to PR1's baseline. It does not approve a FAIR. Read the [specification and numbered acceptance criteria](docs/spec.md), [original delivery plan](docs/delivery-plan.md) and [AC12–AC15 plan](docs/ac12-15-plan.md).
 
 ## Install for the synthetic trial
 
@@ -65,13 +65,34 @@ Desktop, CLI and workbook summaries count unresolved Form 3 targets separately f
 - Conflicting document identity or malformed/incomplete measurement content blocks all measurement writes. A verified out-of-tolerance value still transfers and is flagged.
 - Require a common explicitly labelled drawing or part identifier. Discover labels and local value cells only above the validated Form 3 characteristic headings; body/footer labels cannot supply header identity. Header values can follow explicit simple cell references, including references to another worksheet. Each PDF measurement page must share a drawing or part identifier directly or through another page. Missing revision or serial warns. Ambiguous or unverified workbook identity values block transfer. Real-job identity policy needs Quality confirmation.
 - Unit consistency is checked across all explicitly labelled unit values on the Form 3 worksheet, including its body and footer. Restricting identity discovery to the header does not hide a conflicting unit declaration elsewhere.
-- Use one English, two-line, text-based GEOPAK layout with explicit units and page numbering. Images in the measurement table block transfer. Handwritten amendments are outside the supported input contract.
+- Recognize the original synthetic layout and the English GEOPAK repeat-mode first/continuation layout. Preserve source page/program line and printed tokens. Known decorative outer gutters are separate from critical measurement columns; images over critical text block writes. Typed balloon-labelled readings and PASS notes are review annotations, never machine Actuals. A typed reading on the same balloon makes a candidate review-only. Handwriting/OCR remain unsupported.
 - Preserve existing content and original ZIP parts through narrow OOXML edits. Existing output paths, signed/encrypted/macro-enabled and unsupported workbooks are rejected.
 
 ## Fixture provenance and manual checks
 
-All fixtures were generated from scratch by `tools/generate_fixtures.py`. The image is a synthetic geometric mark; PDF/XLSX metadata uses synthetic authors and identifiers. Regenerate with `python tools/generate_fixtures.py`. Private source archives, reports and workbooks are not included.
+PR1 fixtures were generated from scratch by `tools/generate_fixtures.py`. Their image is a synthetic geometric mark; PDF/XLSX metadata uses synthetic authors and identifiers. Regenerate with `python tools/generate_fixtures.py`. The supplied-template demo below seeds invented job details into a disposable template copy. Private source archives, reports and workbooks are not included.
 
 Automated checks exercise the public transfer service and real synthetic PDF/XLSX files, plus the CLI. The CI matrix runs Python 3.12 on Windows and macOS. A passing headless test does not verify desktop appearance or Excel behaviour.
 
 Before a real pilot, manually verify on both operating systems: file pickers, Transfer/Open draft, long paths, desktop progress/errors, Excel opening without a repair warning, formula recalculation, visual/print fidelity and source-column conventions. PR1 provides no packaged installer and performs no completed-job pilot.
+
+## Supplied-template proof: AC12–AC15
+
+The public template is a layout reference with blank requirements and results. The inspector supplies the completed characteristic requirements in their own job workbook. The importer always copies that job workbook; it does not replace it with a new template.
+
+Generate a disposable template copy with invented job details and a two-page synthetic report, then run the ordinary importer:
+
+```sh
+python tools/generate_template_demo.py --output-dir output/template-demo
+python -m am_cmm transfer --form3 output/template-demo/seeded-job.xlsx --report output/template-demo/report.pdf --output output/template-demo/draft.xlsx
+python tools/generate_template_demo.py --output-dir output/template-changed --actual 10.0064
+python -m am_cmm transfer --form3 output/template-demo/seeded-job.xlsx --report output/template-changed/report.pdf --output output/template-changed/draft.xlsx
+```
+
+Reopen the saved drafts: Results G17 changes from text `10.0042` to `10.0064`; G30 is `8.0020`, G43 is `12.0101` (flagged out of tolerance), and their Tooling cells J17/J30/J43 contain `CMM`. The two candidates for the ambiguous diameter leave G44/J44 blank. All three eligible diameters are processed by the same rule. Other uncovered/non-diameter rows remain unfilled with reasons. The tests verify input hashes and unchanged workbook parts, not just review-sheet entries.
+
+### Quality decisions and blocked replay
+
+A non-applicable FAIR serial paired with a numbered report serial needs an explicit same-article decision. Unprinted dimensional units need an explicit millimetre decision covering the workbook/report. The importer never infers either. Without them it saves a review-only workbook, retaining locally verified candidates and source references. This is a blocked replay, not successful real-job transfer.
+
+An already documented decision can be supplied through `--quality-decision path/to/private-decision.json`. The JSON contains `workbook_sha256`, `report_sha256`, `reference`, and optional `dimensional_units: "mm"` and `serial_pair: ["N/A", "SYN-ARTICLE-7"]` (synthetic example). Both fingerprints must match the exact inputs, including any Results-cleared working copy. A decision cannot override printed unit conflicts, different primary identifiers, ordinary serial conflicts, malformed parsing or ambiguous measurements. The reference and applied exceptions are recorded in CMM Review. Keep all real decision records and replay observations outside this repository.
