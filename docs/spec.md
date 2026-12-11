@@ -1,6 +1,6 @@
 # CMM to FAIR transfer: MVP specification
 
-Status: agreed direction; PR1 implements the diameter-only synthetic slice. A&M Quality owns review and sign-off. Neither example layout is a confirmed current A&M master.
+Status: agreed direction; PR1 implements the diameter-only synthetic slice. The separate AC12–AC15 draft adds supplied-template and GEOPAK repeat-mode support, with private write authorization subject to Quality decisions. A&M Quality owns review and sign-off. Neither example layout is a confirmed current A&M master.
 
 ## Outcome and boundaries
 
@@ -36,9 +36,9 @@ Successful example: Char 12 Diameter `Ø10.000 +0.010/-0.000`, CMM Line 100, Act
 
 Ambiguous example: Dim 13 Lines 110 and 120, Actuals 5.0040 and 5.0060, no instances -> no Results/Tooling writes; both candidates appear in CMM Review with AMBIGUOUS_DIM_NUMBER.
 
-## Next slice: transfer into the supplied A&M workbook
+## AC12–AC15: transfer into the supplied A&M workbook
 
-These criteria describe the next implementation. PR1's synthetic trial remains the baseline.
+These criteria describe the separate supplied-template implementation. PR1's synthetic trial remains the baseline. Numeric identifiers longer than 15 decimal digits must be stored as text; numeric forms are withheld because Excel's precision can change their identity and conceal duplicates.
 
 | Criterion | Acceptance through the normal transfer entry point |
 | --- | --- |

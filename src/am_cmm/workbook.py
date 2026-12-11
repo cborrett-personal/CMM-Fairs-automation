@@ -30,6 +30,7 @@ _WORKSHEET_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.w
 _ADDRESS = re.compile(r'([A-Z]{1,3})([1-9][0-9]{0,6})')
 _SIMPLE_REFERENCE = re.compile(r"(?:(?:'((?:[^']|'')+)'|([^'!\[\]]+))!)?(\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6})")
 _CHAR_NO = re.compile(r'[0-9]+[A-Z]?')
+_EXCEL_NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
 _EXCEL_ESCAPE = re.compile(r'_x([0-9a-fA-F]{4})_')
 _INVALID_TEXT = re.compile(r'[\x00-\x08\x0b-\x0d\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
 _NUMBERED_FIELD = re.compile(r'(?:[1-9]|1[0-9])[a-z]')
@@ -46,6 +47,22 @@ _METADATA_LABELS = {
     'revision': 'revision', 'revisionlevel': 'revision', 'issueno': 'revision', 'issuenumber': 'revision',
     'serialno': 'serial', 'serialnumber': 'serial',
     'unit': 'units', 'units': 'units', 'measurementunits': 'units',
+}
+_FORM3_HEADER_LABELS = {'2partname', '4fairidentifier'}
+_FORM3_SECTIONS = {'characteristicaccountability', 'inspectiontestresults'}
+_LINKED_HEADERS = {
+    'firstarticleinspectionreportreleasesheet': (
+        'purchaseorderbatchno',
+        ((('departmentmodule', ''), ('drawingno', 'drawing'), ('drawingrevision', 'revision')),),
+    ),
+    'as9102firstarticleinspectionform1partnumberaccountability': (
+        '9manufacturingprocessref',
+        (
+            (('1partnumber', 'part'), ('2partname', ''), ('3serialnumber', 'serial'), ('4fairidentifier', '')),
+            (('5partrevisionlevel', ''), ('6drawingnumber', 'drawing'), ('7drawingrevisionlevel', 'revision'),
+             ('8additionalchanges', '')),
+        ),
+    ),
 }
 _REVIEW_TITLE = 'DRAFT — A&M review required'
 _REVIEW_HEADERS = (
@@ -67,6 +84,7 @@ class Target:
     existing_tooling: str
     tooling_present: bool
     issue: str = ''
+    requirement_evidence: str = ''
 
 
 @dataclass(frozen=True)
@@ -281,16 +299,30 @@ class _Package:
             raise ValueError('Invalid XLSX workbook relationships')
         strings = []
         self.number_formats = [0]
+        self.style_fonts = ['']
+        self.rich_strings = set()
         for rel in relationships:
             kind = rel.getAttribute('Type')
             if kind == f'{_DOC_REL}/sharedStrings':
                 node = _document(archive, _related_path(_WORKBOOK, rel), _MAIN, 'sst')
-                strings = [_excel_text(entry) for entry in _elements(node, 'si')]
+                entries = _elements(node, 'si')
+                strings = [_excel_text(entry) for entry in entries]
+                self.rich_strings = {index for index, entry in enumerate(entries) if _first(entry, 'r') is not None}
             elif kind == f'{_DOC_REL}/styles':
                 node = _document(archive, _related_path(_WORKBOOK, rel), _MAIN, 'styleSheet')
                 xfs = _first(node, 'cellXfs')
                 if xfs is not None:
-                    self.number_formats = [int(xf.getAttribute('numFmtId') or 0) for xf in _elements(xfs, 'xf')]
+                    styles = _elements(xfs, 'xf')
+                    self.number_formats = [int(xf.getAttribute('numFmtId') or 0) for xf in styles]
+                    fonts_node = _first(node, 'fonts')
+                    fonts = _elements(fonts_node, 'font') if fonts_node is not None else []
+                    names = [name.getAttribute('val') if (name := _first(font, 'name')) is not None else ''
+                             for font in fonts]
+                    self.style_fonts = []
+                    for style in styles:
+                        index = int(style.getAttribute('fontId') or 0)
+                        applies_font = style.getAttribute('applyFont').casefold() not in {'0', 'false'}
+                        self.style_fonts.append(names[index] if applies_font and 0 <= index < len(names) else '')
         self.worksheet_list = _first_required(self.workbook, 'sheets')
         self.sheet_nodes = _elements(self.worksheet_list, 'sheet')
         self.sheets = {}
@@ -329,6 +361,40 @@ def _plain_integer_format(package, cell):
     return 0 <= style < len(package.number_formats) and package.number_formats[style] in {0, 1}
 
 
+def _integer_identifier(package, cell, value):
+    raw = _text(_first(cell, 'v'))
+    if not _EXCEL_NUMBER.fullmatch(raw) or not _plain_integer_format(package, cell):
+        return ''
+    if type(value) is int:
+        return str(value) if abs(value) < 10**15 else ''
+    if (type(value) is Decimal and value.is_finite()
+            and -10**15 < value < 10**15 and value == value.to_integral_value()):
+        # Excel retains at most 15 significant decimal digits. A longer
+        # identifier must be text so rounding cannot conceal a duplicate key.
+        return str(int(value))
+    return ''
+
+
+def _reference_at(package, sheet, cell):
+    formula = _first(cell, 'f')
+    if formula is None or formula.getAttribute('t') not in {'', 'normal'}:
+        return None
+    match = _SIMPLE_REFERENCE.fullmatch(_text(formula).strip())
+    if match is None:
+        return None
+    named_sheet = (match[1] or match[2] or '').replace("''", "'")
+    if named_sheet:
+        sheet = package.sheets.get(named_sheet.casefold())
+        if sheet is None or '[' in named_sheet or ']' in named_sheet:
+            return None
+    try:
+        point = _coordinate(match[3].replace('$', '').upper())
+    except ValueError:
+        return None
+    # Excel references to non-anchor cells do not inherit a merged label's value.
+    return (sheet, point) if sheet.bounds(point).corner == point else None
+
+
 def _identity_at(package, sheet, point):
     seen = set()
     plain_integer = True
@@ -341,31 +407,66 @@ def _identity_at(package, sheet, point):
             kind = cell.getAttribute('t')
             if kind in {'inlineStr', 's', 'str'} and isinstance(value, str) and value.strip():
                 return value.strip()
-            if (type(value) is int and kind in {'', 'n'} and plain_integer
-                    and _plain_integer_format(package, cell)):
-                return str(value)
+            if kind in {'', 'n'} and plain_integer:
+                return _integer_identifier(package, cell, value)
             break
-        match = _SIMPLE_REFERENCE.fullmatch(_text(formula).strip())
-        if match is None or formula.getAttribute('t') not in {'', 'normal'}:
+        reference = _reference_at(package, sheet, cell)
+        if reference is None:
             break
         plain_integer = plain_integer and _plain_integer_format(package, cell)
-        named_sheet = (match[1] or match[2] or '').replace("''", "'")
-        if named_sheet:
-            sheet = package.sheets.get(named_sheet.casefold())
-            if sheet is None or '[' in named_sheet or ']' in named_sheet:
-                break
-        try:
-            point = _coordinate(match[3].replace('$', '').upper())
-        except ValueError:
-            break
-        # Excel references to non-anchor cells do not inherit a merged label's value.
-        if sheet.bounds(point).corner != point:
-            break
+        sheet, point = reference
     return ''
 
 
-def _read_metadata(package, sheet, header):
-    candidates = defaultdict(dict)
+def _linked_identity_fields(sheet):
+    """Find the stacked identity fields in a supported, explicitly referenced form."""
+    anchors = (
+        (_normal(value), point) for point in sorted(sheet.cells)
+        if isinstance(value := sheet.value(point), str) and not value.startswith('=')
+        and sheet.bounds(point).corner == point
+    )
+    title = next(((label, point) for label, point in anchors if label in _LINKED_HEADERS), None)
+    if title is None:
+        return {}
+    title_label, (title_row, _) = title
+    boundary, rows = _LINKED_HEADERS[title_label]
+    labels = defaultdict(list)
+    for label, point in anchors:
+        if label == boundary and point[0] > title_row:
+            end = point[0]
+            break
+        if label in _LINKED_HEADERS:
+            return {}
+        labels[label].append(point)
+    else:
+        return {}
+    fields = {}
+    previous_row = title_row
+    for row_schema in rows:
+        headings = []
+        for label, _ in row_schema:
+            points = [point for point in labels[label] if title_row < point[0] < end]
+            if len(points) != 1:
+                return {}
+            headings.append(sheet.bounds(points[0]))
+        row = headings[0].corner[0]
+        if (row <= previous_row or any(heading.corner[0] != row for heading in headings)
+                or any(left.end[1] + 1 != right.corner[1] for left, right in zip(headings, headings[1:]))):
+            return {}
+        previous_row = row
+        for (_, key), heading in zip(row_schema, headings):
+            if not key:
+                continue
+            point = (heading.end[0] + 1, heading.corner[1])
+            value = sheet.bounds(point)
+            if value.corner != point or value.end[0] >= end or value.end[1] != heading.end[1]:
+                return {}
+            fields[point] = key
+    return fields
+
+
+def _metadata_slots(sheet, header):
+    """Discover the Form 3 labels, including units declared below the header."""
     for point in sorted(sheet.cells):
         row, col = point
         key = _metadata_label(sheet.value(point))
@@ -387,10 +488,43 @@ def _read_metadata(package, sheet, header):
             value = sheet.value(anchor)
             if value is None or not str(value).strip() or _metadata_label(value) is not None:
                 continue
-            identity = _identity_at(package, sheet, anchor)
-            if key == 'units' and identity.casefold() in {'mm', 'millimeters', 'millimetres'}:
-                identity = 'mm'
-            candidates[key][f'{sheet.name}!{_address(anchor)}'] = identity
+            if header_only and isinstance(value, str) and not value.startswith('='):
+                label = _normal(value)
+                if label in _FORM3_HEADER_LABELS or (label in _FORM3_SECTIONS and value_bounds.end != anchor):
+                    continue
+            yield sheet, anchor, key
+
+
+def _read_metadata(package, sheet, header):
+    candidates = defaultdict(dict)
+    slots = list(_metadata_slots(sheet, header))
+    profiles = {}
+    seen = set()
+    for owner, point, key in slots:
+        slot = (owner.path, point, key)
+        if slot in seen:
+            continue
+        seen.add(slot)
+        value = owner.value(point)
+        if value is None or not str(value).strip():
+            continue
+        reference = _reference_at(package, owner, owner.cells.get(point)) if key != 'units' else None
+        if reference is not None and reference[0] is not owner:
+            linked, anchor = reference
+            if linked.path not in profiles:
+                profiles[linked.path] = _linked_identity_fields(linked)
+            fields = profiles[linked.path]
+            source_key = fields.get(anchor)
+            # A Part Number formula may explicitly use a source slot labelled Drawing No.
+            if source_key == key or (key, source_key) == ('part', 'drawing'):
+                slots.extend((linked, field, role) for field, role in fields.items())
+                linked_value = linked.value(anchor)
+                if key in {'revision', 'serial'} and (linked_value is None or not str(linked_value).strip()):
+                    continue
+        identity = _identity_at(package, owner, point)
+        if key == 'units' and identity.casefold() in {'mm', 'millimeters', 'millimetres'}:
+            identity = 'mm'
+        candidates[key][f'{owner.name}!{_address(point)}'] = identity
     identities = {}
     issues = []
     for key, choices in candidates.items():
@@ -404,6 +538,22 @@ def _read_metadata(package, sheet, header):
             identities[key] = next(iter(choices.values()))
     units = identities.pop('units', '')
     return identities, units, issues
+
+
+def _requirement(package, sheet, point, type_label):
+    text = str(sheet.value(point) or '')
+    if type_label.strip().casefold() != 'diameter' or not text.lstrip().startswith('¡'):
+        return text, ''
+    cell = sheet.cells[point]
+    style = int(cell.getAttribute('s') or 0)
+    if not 0 <= style < len(package.style_fonts) or package.style_fonts[style].casefold() != 'ims':
+        return text, ''
+    kind = cell.getAttribute('t')
+    if ((kind == 's' and int(_text(_first(cell, 'v'))) in package.rich_strings)
+            or (kind == 'inlineStr' and _first(_first(cell, 'is'), 'r') is not None)):
+        return text, ''
+    evidence = f'{sheet.name}!{_address(point)} uses the IMS diameter glyph {text!r}'
+    return text.replace('¡', 'Ø', 1), evidence
 
 
 def _find_header(sheets):
@@ -477,16 +627,17 @@ def _targets(package, sheet, header, columns):
             continue
         seen_char_cells.add(char_cell)
         raw_code = str(char).strip()
-        code = raw_code.upper()
+        numeric = char_cell not in formula_char_cells and sheet.cells[char_cell].getAttribute('t') in {'', 'n'}
+        code = _integer_identifier(package, sheet.cells[char_cell], char) if numeric else raw_code.upper()
         result, tooling = (sheet.value(points[role]) for role in ('results', 'tooling'))
         issues_for_row = []
-        if type(char) in {int, Decimal} and (type(char) is not int or not _plain_integer_format(package, sheet.cells[char_cell])):
+        if not code:
             code = f'{raw_code} (display unverified)'
             issues.append(
                 f'UNVERIFIED_CHAR_NO_FORMAT: {sheet.name}!{_address(char_cell)} '
                 'cannot be verified as an integer in General or 0 format'
             )
-        elif type(char) not in {str, int} or not _CHAR_NO.fullmatch(code):
+        elif type(char) not in {str, int, Decimal} or not _CHAR_NO.fullmatch(code):
             code = raw_code
             issues_for_row.append('UNSUPPORTED_CHAR_NO: unable to verify the characteristic label')
         if any(ranges[role].corner[0] != ranges[role].end[0] for role in ('char', 'type', 'requirement')):
@@ -497,10 +648,12 @@ def _targets(package, sheet, header, columns):
             issues_for_row.append('AMBIGUOUS_FORM3_ROW: a Result or Tooling merge crosses another numbered field')
         if any(area.covers(points[role]) for area in sheet.formula_ranges for role in ('results', 'tooling')):
             issues_for_row.append('FORMULA_DESTINATION: an existing formula controls a destination')
+        type_label = str(sheet.value(points['type']) or '')
+        requirement, requirement_evidence = _requirement(package, sheet, points['requirement'], type_label)
         targets.append(Target(
-            code, str(sheet.value(points['type']) or ''), str(sheet.value(points['requirement']) or ''),
+            code, type_label, requirement,
             _address(points['results']), _address(points['tooling']), result, result is not None,
-            '' if tooling is None else str(tooling), tooling is not None, ' | '.join(issues_for_row),
+            '' if tooling is None else str(tooling), tooling is not None, ' | '.join(issues_for_row), requirement_evidence,
         ))
     for point in sorted(formula_char_cells):
         issues.append(

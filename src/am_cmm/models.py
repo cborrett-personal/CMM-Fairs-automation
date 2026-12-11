@@ -17,6 +17,26 @@ class Measurement:
     page: int
     visual_lines: tuple[int, int]
     raw_text: str
+    element_name: str = ""
+    deviation: str = ""
+    axis: str = ""
+    detail_axis: str = ""
+    detail_nominal: str = ""
+    detail_actual: str = ""
+    actual_column: str = "Actual"
+
+    @property
+    def is_scalar(self) -> bool:
+        return not any((self.axis, self.detail_axis, self.detail_nominal, self.detail_actual))
+
+
+@dataclass(frozen=True)
+class ReportAnnotation:
+    page: int
+    visual_lines: tuple[int, ...]
+    text: str
+    balloon_label: str
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -28,3 +48,4 @@ class ParsedReport:
     records: tuple[Measurement, ...] = ()
     issues: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    annotations: tuple[ReportAnnotation, ...] = ()

@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 
-RULE = "diameter-actual-mm-v1"
+RULE = "diameter-actual-mm-v2"
 _NUMBER = r"\d+(?:\.\d+)?"
 _DECIMAL = re.compile(r"[+-]?\d+(?:\.\d+)?\Z")
 
@@ -22,6 +22,7 @@ class TransferOutcome:
     kept_existing: int = 0
     out_of_tolerance: int = 0
     unmatched_source_count: int = 0
+    verified_held_count: int = 0
 
 
 def diameter_requirement(text):
@@ -66,45 +67,34 @@ def _review(form, report, *, target=None, rec=None, status, reason="", value="",
         "PDF page": rec.page if rec else "",
         "CMM line": rec.line_no if rec else "",
         "Visual lines": f"{rec.visual_lines[0]}–{rec.visual_lines[1]}" if rec else "",
-        "Source column": "Actual" if rec else "",
+        "Source column": getattr(rec, "actual_column", "Actual") if rec else "",
         "Source value": rec.actual if rec else "",
         "Element No.": rec.element_no if rec else "",
-        "Validation": evidence + (f"; raw record: {rec.raw_text}" if rec else ""),
+        "Validation": evidence + (f"; {target.requirement_evidence}" if target and getattr(target, "requirement_evidence", "") else "") + (f"; raw record: {rec.raw_text}" if rec else ""),
         "Rule": RULE,
         "Report SHA256": report.sha256,
         "Existing value": target.existing_result if target and target.results_present else "",
     }
 
 
-def plan_transfer(form, report):
+def plan_transfer(form, report, *, quality_decision=None):
     """Collect every decision before allowing the writer to touch a copied cell."""
     from .workbook import DraftPlan
 
-    issues = list(form.issues) + list(report.issues)
-    warnings = list(form.warnings) + list(report.warnings)
-    for key in ("drawing", "part", "revision", "serial"):
-        left, right = form.identities.get(key, ""), report.identities.get(key, "")
-        if left and right and left != right:
-            issues.append(f"IDENTITY_CONFLICT: {key}: workbook {left!r}; PDF {right!r}")
-    common = [key for key in ("drawing", "part") if form.identities.get(key) and report.identities.get(key)]
-    if not common:
-        issues.append("IDENTITY_MISSING: no verified common drawing or part identifier in the Form 3 header and report")
-    for key in ("revision", "serial"):
-        if not form.identities.get(key) or not report.identities.get(key):
-            warnings.append(f"IDENTITY_MISSING_WARNING: {key}; inspector must confirm")
-    if not form.units or not report.units:
-        issues.append("UNITS_UNVERIFIED: explicit workbook and report units are required")
-    elif form.units != "mm" or report.units != "mm":
-        issues.append(f"UNIT_CONFLICT_OR_UNSUPPORTED: workbook {form.units!r}; PDF {report.units!r}; only mm is supported")
-    # Keep explanations stable when independent checks produce the same message.
-    issues = list(dict.fromkeys(issues))
-    warnings = list(dict.fromkeys(warnings))
+    from .quality import document_checks
+    issues, warnings, common = document_checks(form, report, quality_decision)
+    quality_pending_only = bool(issues) and all(message.startswith(("SERIAL_QUALITY_REQUIRED:", "UNITS_UNVERIFIED:")) for message in issues)
     by_dim = defaultdict(list)
     for index, rec in enumerate(report.records):
         by_dim[rec.dim_no].append((index, rec))
     elements = Counter((r.element_no, r.characteristic.casefold()) for r in report.records if r.element_no)
     rows, writes, used = [], {}, set()
-    transferred = unresolved = existing = oot = 0
+    annotated_keys = set()
+    for annotation in getattr(report, "annotations", ()):
+        label = re.fullmatch(r"#?BUB_([0-9]+[A-Za-z]?)", annotation.balloon_label)
+        if label and annotation.text.strip() != annotation.balloon_label:
+            annotated_keys.add(label[1].upper())
+    transferred = unresolved = existing = oot = verified_held = 0
     for target in form.targets:
         matches = by_dim.get(target.char_no, [])
         used.update(i for i, _ in matches)
@@ -115,12 +105,6 @@ def plan_transfer(form, report):
                 rows.append(_review(form, report, target=target, rec=rec, status="KEPT_EXISTING",
                                     reason="EXISTING_RESULT: unchanged, including zero and formulas"))
             continue
-        if issues:
-            unresolved += 1
-            for rec in candidates:
-                rows.append(_review(form, report, target=target, rec=rec, status="BLOCKED",
-                                    reason="; ".join(issues)))
-            continue
         reason = ""
         rec = candidates[0]
         if target.issue:
@@ -129,10 +113,14 @@ def plan_transfer(form, report):
             reason = "AMBIGUOUS_DIM_NUMBER: multiple readings without unique instance identity"
         elif not matches:
             reason = "NO_CMM_RECORD: no source record with this Char No."
+        elif target.char_no in annotated_keys:
+            reason = "ANNOTATED_CHARACTERISTIC_REVIEW: a balloon-labelled typed reading or note also refers to this characteristic"
         elif elements[(rec.element_no, rec.characteristic.casefold())] > 1:
             reason = "REPEATED_ELEMENT: independent instance identity is unverified"
         elif target.type_label.strip().casefold() != "diameter" or rec.characteristic.strip().casefold() != "diameter":
             reason = "TYPE_CONFLICT_OR_UNSUPPORTED: only an explicit Diameter/Diameter pair can transfer"
+        elif not getattr(rec, "is_scalar", True):
+            reason = "MULTI_COMPONENT_UNSUPPORTED: a diameter requires a scalar Actual"
         elif target.tooling_present and target.existing_tooling.strip().casefold() != "cmm":
             reason = "TOOLING_CONFLICT: existing Tooling is not CMM"
         bounds = diameter_requirement(target.requirement)
@@ -152,19 +140,26 @@ def plan_transfer(form, report):
                 actual = _decimal(rec.actual)
                 out = actual < nominal + lower or actual > nominal + upper
                 status = "OUT_OF_TOLERANCE" if out else "WITHIN_LIMITS"
-                evidence = (f"identity matched ({','.join(common)}); Diameter; units mm; "
+                evidence = (f"LOCAL_DIAMETER_VERIFIED: Dim/Char, Diameter, scalar Actual; "
                             f"nominal {rec.nominal}; lower {rec.lower}; upper {rec.upper}; {status}")
-                writes[target.results_cell] = rec.actual
-                if not target.tooling_present:
-                    writes[target.tooling_cell] = "CMM"
-                transferred += 1
-                oot += int(out)
-                rows.append(_review(form, report, target=target, rec=rec, status="TRANSFERRED",
-                                    reason=status, value=rec.actual, evidence=evidence))
+                if issues:
+                    unresolved += 1
+                    verified_held += int(quality_pending_only)
+                    rows.append(_review(form, report, target=target, rec=rec, status="BLOCKED",
+                                        reason="; ".join(issues), evidence=evidence + "; NOT WRITTEN: document authorization pending"))
+                else:
+                    writes[target.results_cell] = rec.actual
+                    if not target.tooling_present:
+                        writes[target.tooling_cell] = "CMM"
+                    transferred += 1
+                    oot += int(out)
+                    rows.append(_review(form, report, target=target, rec=rec, status="TRANSFERRED",
+                                        reason=status, value=rec.actual, evidence=evidence + "; document identity and units verified"))
         if reason:
             unresolved += 1
             for candidate in candidates:
-                rows.append(_review(form, report, target=target, rec=candidate, status="NEEDS_REVIEW", reason=reason))
+                rows.append(_review(form, report, target=target, rec=candidate,
+                                    status="BLOCKED" if issues else "NEEDS_REVIEW", reason="; ".join([reason] + issues)))
     unmatched = []
     for index, rec in enumerate(report.records):
         if index not in used:
@@ -179,6 +174,16 @@ def plan_transfer(form, report):
             message = f"{detail} {reason}."
             unmatched.append(message)
             rows.append(_review(form, report, rec=rec, status="NEEDS_REVIEW", reason=message))
+    annotations = getattr(report, "annotations", ())
+    for annotation in annotations:
+        rows.append({
+            "Status": "ANNOTATION", "Char No.": annotation.balloon_label,
+            "Report": report.source, "PDF page": annotation.page,
+            "Visual lines": f"{annotation.visual_lines[0]}–{annotation.visual_lines[-1]}",
+            "Source value": annotation.text, "Reason": annotation.reason,
+            "Source column": "Annotation (not a machine Actual)", "Rule": RULE,
+            "Report SHA256": report.sha256,
+        })
     for issue in issues:
         rows.append(_review(form, report, status="BLOCKED", reason=issue))
     for warning in warnings:
@@ -191,17 +196,20 @@ def plan_transfer(form, report):
         f"{unmatched_count} unmatched CMM {reading_label}; "
         f"{existing} existing retained; {oot} out of tolerance"
     )
+    if verified_held:
+        summary += f"; {verified_held} locally verified diameter candidates held pending Quality"
     metadata = {
         "report": report.source, "report_sha256": report.sha256, "workbook_sha256": form.sha256,
         "rule": RULE, "identity": "BLOCKED" if issues else "MATCHED (see warnings)",
         "status": "BLOCKED" if issues else "DRAFT", "summary": summary,
         "transferred": str(transferred), "held": str(unresolved), "existing": str(existing), "oot": str(oot),
-        "unmatched_sources": str(unmatched_count),
+        "unmatched_sources": str(unmatched_count), "verified_held": str(verified_held),
     }
-    return DraftPlan(form.sheet_path, form.sheet_name, writes, tuple(rows), metadata, tuple(unmatched + issues + warnings))
+    notes = [f"{len(annotations)} report annotations retained in CMM Review; none written as machine Actual values"] if annotations else []
+    return DraftPlan(form.sheet_path, form.sheet_name, writes, tuple(rows), metadata, tuple(unmatched + issues + warnings + notes))
 
 
-def transfer(form3_path, pdf_path, output_path):
+def transfer(form3_path, pdf_path, output_path, *, quality_decision=None):
     """Normal entry point: both clients and all journey tests call this service."""
     from .parser import parse_cmm
     from .workbook import read_form3, write_draft
@@ -214,7 +222,7 @@ def transfer(form3_path, pdf_path, output_path):
         raise FileExistsError(f"Output already exists: {output_path}")
     form = read_form3(form3_path)
     report = parse_cmm(pdf_path)
-    plan = plan_transfer(form, report)
+    plan = plan_transfer(form, report, quality_decision=quality_decision)
     # A changed input is not the document whose identity was validated.
     if sha256(pdf_path.read_bytes()).hexdigest() != report.sha256:
         raise ValueError("PDF changed during transfer; no draft was published")
@@ -228,4 +236,5 @@ def transfer(form3_path, pdf_path, output_path):
         kept_existing=int(plan.metadata["existing"]),
         out_of_tolerance=int(plan.metadata["oot"]),
         unmatched_source_count=int(plan.metadata["unmatched_sources"]),
+        verified_held_count=int(plan.metadata["verified_held"]),
     )

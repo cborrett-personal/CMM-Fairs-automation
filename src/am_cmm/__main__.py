@@ -13,6 +13,7 @@ def main(argv=None):
     command.add_argument("--form3", required=True, type=Path, help="Partially populated Form 3 XLSX")
     command.add_argument("--report", required=True, type=Path, help="Supported text-based GEOPAK PDF")
     command.add_argument("--output", required=True, type=Path, help="New draft XLSX path (must not exist)")
+    command.add_argument("--quality-decision", type=Path, help="Optional fingerprint-bound JSON record of an already documented A&M Quality decision")
     args = parser.parse_args(argv)
     try:
         if args.command is None:
@@ -22,7 +23,9 @@ def main(argv=None):
             return 0
         from .service import transfer
 
-        outcome = transfer(args.form3, args.report, args.output)
+        from .quality import load_quality_decision
+        decision = load_quality_decision(args.quality_decision) if args.quality_decision else None
+        outcome = transfer(args.form3, args.report, args.output, quality_decision=decision)
         print(f"Draft saved: {outcome.output_path}")
         for message in outcome.messages:
             print(message)
