@@ -16,3 +16,4 @@ tests/fixtures/*-CMM-draft*.xlsx
 !tests/fixtures/form3-candidate.xlsx
 !tests/fixtures/form3-v512.xlsx
 !tests/fixtures/geopak.pdf
+!templates/am-fair-form3.xlsx

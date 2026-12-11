@@ -2,7 +2,7 @@
 
 Local, deterministic transfer of verified CMM measurements into a new draft Form 3 workbook. A&M retains review and sign-off.
 
-This public repository contains only synthetic fixtures and newly authored project material.
+The [blank A&M FAIR workbook](templates/am-fair-form3.xlsx) is available for layout and compatibility tests. Inspectors supply a job-specific copy with the drawing characteristics filled in. The importer saves a new workbook with verified measurements in Form 3 Results. Public measurement fixtures use synthetic data.
 
 PR1 is a source-run, diameter-only slice for review. It does not establish compatibility with A&M's current master, and it does not approve a FAIR. Read the [MVP specification and numbered acceptance criteria](docs/spec.md) and [delivery plan](docs/delivery-plan.md).
 

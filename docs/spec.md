@@ -6,7 +6,9 @@ Status: agreed direction; PR1 implements the diameter-only synthetic slice. A&M 
 
 On Windows or macOS an inspector selects a partially populated Form 3 XLSX and one supported, text-based Mitutoyo GEOPAK measurement PDF, clicks **Transfer results**, and opens a new draft XLSX. Processing is local, deterministic, and requires neither a drawing nor a prompt. PR1 supports one English, two-line GEOPAK table layout, explicit millimetres, and scalar Diameter Actual values only. CSV, OCR/handwriting, multiple reports, non-diameter automatic transfer, inferred instance/order matching, and approval are excluded.
 
-Only synthetic fixtures and newly authored project material may be committed. Private reports, workbooks, archives and copied legacy source/docs must stay outside the repository.
+The inspector supplies the job workbook with its drawing-derived characteristic numbers, types and requirements already present. The CMM PDF supplies the measured values. The deliverable is a new copy of **that job workbook** with verified measurements in Form 3 field 9 and, where established, CMM in blank field 10. CMM Review explains the writes and exceptions. Acceptance requires reopening the saved workbook and checking the Form 3 cells themselves.
+
+The supplied [blank A&M FAIR workbook](../templates/am-fair-form3.xlsx) is the repository's layout reference. Its five worksheets, formulas, merged ranges, formatting and logo are preserved. The public copy omits the personal author property and Google Sheets export metadata. It has characteristic numbers but no job requirements, results or tooling. Use disposable copies for testing. All job data and machine reports used in public tests must be synthetic. Real job inputs, outputs, historical answers and original skill archives stay private.
 
 ## Layout correction
 
@@ -24,7 +26,7 @@ The candidate layout uses `AS9102 Form 3`, `C16` Char No., `G16` Results and `J1
 8. **AC08 — Out of tolerance.** A verified diameter Actual `10.0101` transfers unchanged and is flagged OUT_OF_TOLERANCE. Limits are inclusive; `10.0100` is WITHIN_LIMITS. A mismatched source specification instead prevents transfer. No conformity/sign-off/nonconformance field is populated.
 9. **AC09 — Traceability and summaries.** Every transfer records PDF filename and SHA-256, one-based PDF page, CMM Line, extracted visual line range, source column Actual, raw value, target sheet/cell, validation evidence and rule version. Exceptions include available source references; missing sources are stated explicitly. Distinguish source values from values actually written. Desktop, CLI and CMM Review summaries show separate counts for unresolved Form 3 targets and unmatched CMM source readings. Unresolved targets are target rows neither transferred nor retained as existing, including targets blocked by a document-wide issue. Unmatched readings have no corresponding Form 3 target association; ambiguous candidates already associated with a target are not counted again as unmatched. Unmatched readings, such as Dim 999, remain visible with their source references even when every Form 3 target is accounted for.
 10. **AC10 — Preserve files and package.** Both input hashes remain unchanged. Output is a new non-colliding XLSX. Preserve original cell styles, formulas, merges, other entries, drawings, print settings and prior review sheets. Narrow OOXML edits are allowed only for approved result/tool cells, the appended review worksheet, workbook relationships/content types and recalculation/view metadata. Reopen/validate before publishing; never overwrite existing files. Encrypted, digitally signed, macro-enabled and unsupported packages are rejected.
-11. **AC11 — Determinism and privacy.** The same inputs/rules produce the same semantic plan on both platforms. Keep raw tokens plus Decimal arithmetic, version the rules, lock dependencies, and use only synthetic public fixtures. Machine-printed text is the supported input; no claim is made to detect handwritten amendments.
+11. **AC11 — Determinism and privacy.** The same inputs/rules produce the same semantic plan on both platforms. Keep raw tokens plus Decimal arithmetic, version the rules, lock dependencies, and use synthetic measurements and identities in public tests, including tests based on a copy of the blank template. Machine-printed text is the supported input; no claim is made to detect handwritten amendments.
 
 ## PR1 example and evidence contract
 
@@ -33,6 +35,19 @@ Use five target characteristics: Char 12/13 blank; Char 14 with text result 25.0
 Successful example: Char 12 Diameter `Ø10.000 +0.010/-0.000`, CMM Line 100, Actual 10.0042 -> Results text 10.0042 and blank Tooling -> CMM. Review links to the original page/line/column and resolved workbook anchor.
 
 Ambiguous example: Dim 13 Lines 110 and 120, Actuals 5.0040 and 5.0060, no instances -> no Results/Tooling writes; both candidates appear in CMM Review with AMBIGUOUS_DIM_NUMBER.
+
+## Next slice: transfer into the supplied A&M workbook
+
+These criteria describe the next implementation. PR1's synthetic trial remains the baseline.
+
+| Criterion | Acceptance through the normal transfer entry point |
+| --- | --- |
+| AC12 · Template input | Seed a disposable copy of the supplied template with invented job identity and characteristic requirements. Keep field 9 and field 10 empty on eligible rows. Resolve numbered headings, merged anchors and explicitly linked header values across worksheets. Verify that integral characteristic numbers stored as decimal tokens match their displayed identifiers unambiguously. Preserve existing entries, including meaningful leading zeros. |
+| AC13 · GEOPAK input | Recognise the real report's first-page and continuation-page structures, including repeated headers, page footers and two-line measurements. Carry source page, program line, Dim No., characteristic, value column and printed value. Separate typed balloon-labelled readings and PASS notes from machine records. Explain each unsupported or ambiguous reading. |
+| AC14 · Saved Form 3 | For every eligible, uniquely matched diameter, transfer the printed Actual as text into field 9 and write CMM into blank field 10. Close and reopen the output XLSX and assert both cells and the review trace. Change the source Actual in a second test and prove the saved result changes. Include an ambiguous case with blank destination cells. Preserve both inputs and the workbook's other forms, formulas, formatting and print layout. |
+| AC15 · Private replay | Run the same service with the real CMM PDF and a private copy of the job workbook with Results and Tooling cleared. Record the observed saved-cell outcomes and withheld reasons privately. Compare with the completed FAIR only after transfer. An absent unit or a non-applicable FAIR serial paired with a numbered CMM serial requires a documented Quality decision before it can authorize writes. Retain proven candidates for review while that decision is pending. A review-only output does not demonstrate a successful real-job transfer. |
+
+Use the same matching rule for every eligible row. Production code must discover the target from the characteristic and headings. Job-specific values and cell addresses belong only in private acceptance checks.
 
 ## Quality decisions and later pilot
 

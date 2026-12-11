@@ -5,7 +5,7 @@ Implement PR1 only in this change. Each later PR needs a separate instruction.
 | PR | Deliverable and independent verification |
 | --- | --- |
 | 1 | Diameter-only complete synthetic journey, native window + CLI, heading-discovered layouts, restricted writer, review ledger, all first-write safety guards and acceptance tests. |
-| 2 | Broader input, identifier, continuation and workbook-preservation matrix. No weakening of PR1 guards. |
+| 2 | Use the supplied blank A&M template and multi-page GEOPAK layout. Demonstrate a verified diameter in the saved Form 3 Results cell, with tooling and source trace. Exercise header references, repeated features, blocked inputs and workbook preservation. See [AC12–AC15](spec.md#next-slice-transfer-into-the-supplied-am-workbook). |
 | 3 | Approved scalar grammar/type and explicit-instance coverage; no order-based matching. |
 | 4 | Individually Quality-approved Actual/Error measurement variants; unsupported conventions remain blank. |
 | 5 | OS-native packaging, manual Excel/desktop checks and completed-job pilot. |
