@@ -1,14 +1,16 @@
 # Delivery plan
 
-Implement PR1 only in this change. Each later PR needs a separate instruction.
+PR1 established the baseline below. Subsequent user instructions authorized the stacked slices and the complete coverage audit. Keep each PR open and in draft for independent review; publish only synthetic job data and newly authored project material.
 
 | PR | Deliverable and independent verification |
 | --- | --- |
 | 1 | Diameter-only complete synthetic journey, native window + CLI, heading-discovered layouts, restricted writer, review ledger, all first-write safety guards and acceptance tests. |
 | 2 | Use the supplied blank A&M template and multi-page GEOPAK layout. Demonstrate a verified diameter in the saved Form 3 Results cell, with tooling and source trace. Exercise header references, repeated features, blocked inputs and workbook preservation. See [AC12–AC15](spec.md#next-slice-transfer-into-the-supplied-am-workbook). |
-| 3 | Approved scalar grammar/type and explicit-instance coverage; no order-based matching. |
-| 4 | Individually Quality-approved Actual/Error measurement variants; unsupported conventions remain blank. |
-| 5 | OS-native packaging, manual Excel/desktop checks and completed-job pilot. |
+| 3 | Verified single-distance Actual transfer, retaining diameter behaviour and saved-cell/source-change proof. |
+| 4 | Plain nominal diameter/distance transfer with explicit tolerance-review status and no conformity verdict. |
+| 5 | Scalar Radius, bounded numeric serialization handling and explicit record ownership; complete private source/target accounting. |
+| 6 | Parent-family review, exact-input TEST ONLY reporting conventions, optional desktop decision record and persistent experimental labels. Normal-importer synthetic regressions and full private saved-workbook audit. |
+| Later | A&M semantic decisions, OS-native packaging, manual Excel/desktop checks and independently adjudicated completed-job pilot. These are not approved by successful automated tests. |
 
 ## PR1 implementation sequence
 

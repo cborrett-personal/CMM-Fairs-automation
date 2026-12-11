@@ -33,7 +33,7 @@ python -m pytest -q
 python -m am_cmm
 ```
 
-In the window select `tests/fixtures/form3-candidate.xlsx` and `tests/fixtures/geopak.pdf`, click **Transfer results**, then **Open draft**. Repeat using `tests/fixtures/form3-v512.xlsx`. The window chooses a new `-CMM-draft.xlsx` name beside the selected workbook, adding a counter when necessary. Keep generated drafts private and outside commits.
+In the window select `tests/fixtures/form3-candidate.xlsx` and `tests/fixtures/geopak.pdf`, click **Transfer results**, then **Open draft**. Repeat using `tests/fixtures/form3-v512.xlsx`. The window chooses a new `-CMM-draft.xlsx` name beside the selected workbook, adding a counter when necessary. An optional third selector accepts an exact-input decision JSON record. TEST ONLY records or an inherited TEST ONLY draft receive a `-TEST_ONLY-CMM-draft.xlsx` output name and prominent review warnings. Keep generated drafts and real records private and outside commits.
 
 ## Try the same service without a window
 
@@ -55,7 +55,7 @@ Expected results:
 
 Each draft retains text `25.0500`, numeric zero and the blank-display formula in the next three Results cells. CMM Review lists both Char 13 readings (5.0040, 5.0060; CMM Lines 110 and 120), the preserved entries and the one transferred reading with report hash, PDF page 1, CMM Line 100, visual lines 7–8 and Actual source column. Neither input file changes.
 
-Desktop, CLI and workbook summaries count unresolved Form 3 targets separately from unmatched CMM readings. A target is unresolved when it is neither transferred nor preserved as an existing result. A source reading is unmatched when it has no corresponding Form 3 target. The two Char 13 candidates belong to one unresolved target and are not counted again as unmatched. A report-only Dim 999 is reported with its value and source location even if all workbook targets are already accounted for.
+Desktop, CLI and workbook summaries count unresolved Form 3 targets separately from unmatched CMM readings. A target is unresolved when it is neither transferred nor preserved as an existing result. A source reading is unmatched when it has neither an individual Form 3 target nor a possible suffixed parent group. The two Char 13 candidates belong to one unresolved target and are not counted again as unmatched. A report-only Dim 999 is reported with its value and source location even if all workbook targets are already accounted for. Parent-group source readings have a separate count and `INSTANCE_MAPPING_UNVERIFIED` status, with candidate target keys but no assigned destination.
 
 ## Supported scope
 
@@ -106,7 +106,7 @@ python -m am_cmm transfer --form3 output/distance-demo/distance-candidate.xlsx -
 
 The synthetic candidate journey keeps the original diameter in G17/J17 and adds Char 45's Actual `6.4148` as text in G22 with CMM in J22. The two Char 46 candidates leave G23/J23 blank. Existing text, zero and blank-display formula entries remain unchanged. See CMM Review for each source page, CMM line, Actual value and resolved destination. Generate a second directory with `--actual 6.4210` and rerun against the same source workbook to verify that the saved result follows the changed Actual.
 
-Only an explicit Distance family is supported: generic Distance or a single X/Y/Z axis. Axis-specific workbook types require that exact source axis. A strictly positive nominal must match without sign conversion, Actual must have no minus sign, and the printed Deviation must equal Actual minus nominal exactly. Missing/inconsistent/rounded Deviation, negative zero, negative nominal/Actual, compound requirements and repeated readings stay in review. This sign check applies to Distance, Radius and nominal-only Diameter. Fully toleranced Diameter retains its established eligibility rule. No value is taken from Error.
+The default Distance rule supports generic Distance or a single X/Y/Z axis. Axis-specific workbook types require that exact source axis. A strictly positive nominal must match without sign conversion, Actual must have no minus sign, and the printed Deviation must equal Actual minus nominal exactly. Missing/inconsistent/rounded Deviation, negative zero, negative nominal/Actual, compound requirements and repeated readings stay in review. This sign check applies to Distance, Radius and nominal-only Diameter. Fully toleranced Diameter retains its established eligibility rule. The default scalar rule never takes a value from Error. Explicit TEST ONLY exceptions are described below.
 
 ## Nominal-only measurements
 
@@ -127,3 +127,30 @@ Scalar `Radius` reports can match a FAIR `Radius`/`Radii` designator with a comp
 Distinct printed Dim records may legitimately reuse a geometric element. Ambiguity checks operate within a Dim, and every record must still resolve to one destination. A suffixed target can associate using an exact complete element name plus matching numeric Dim base; source order, numeric suffixes and matching counts never establish A/B identity. CMM Review retains the original source index, Dim and element name.
 
 For literal General-format numeric requirements only, a serialization artifact may be canonicalized by truncating to 15 significant decimal digits toward zero **only when the raw and canonical values have the identical finite normal binary64 representation**. Raw and canonical tokens and the rule remain in Review; input cells, identifiers, text requirements and printed CMM values are never rounded. Material precision differences and unverified formats remain unresolved. This bounded importer policy is informed by [Microsoft's Excel precision documentation](https://support.microsoft.com/en-us/excel/change-formula-recalculation-iteration-or-precision-in-excel); it does not enable workbook-wide precision-as-displayed.
+
+## Grouped review and TEST ONLY replays: AC30–AC35
+
+The normal two-file transfer still applies the default verified scalar rules. A readable Distance requirement ending in `ALONG THE GROOVE` retains its complete text, including line breaks. A unique numbered measurement can copy with feature-scope validation pending; explicit matching groove wording verifies scope, and conflicting/negated wording withholds it. Unresolved equal-spacing relationships and undecoded IMS symbols remain in review.
+
+For a historical experiment awaiting Quality confirmation, an exact-input JSON record may explicitly set `purpose: "test-only"`. Optional reporting fields are:
+
+```json
+{
+  "distance_reporting": "magnitude",
+  "form_result_fallbacks": ["parallelism", "perpendicularity"],
+  "historical_metric_columns": {"position": "Deviation", "concentricity": "Deviation"},
+  "reference_nominals": true
+}
+```
+
+These are additions to the required input hashes and reference, not a complete record. Each field is opt-in. Magnitude verifies the original signed arithmetic and reverses asymmetric tolerance bounds; other scalar families retain their sign rules. Form fallback requires a scalar record and selects Actual, otherwise Deviation, otherwise Error. Historical Position/Concentricity selects the printed Deviation and retains original axis/component evidence, with a legacy-conflict warning where applicable. Complete parenthesized nominals retain REFERENCE status. None of these test-only rules approves the FAIR or supplies missing instance identity. Unknown geometric requirement validation remains pending, without a conformity verdict.
+
+CLI and desktop load the same record; both reject stale hashes. Production `quality` records cannot enable these unapproved reporting conventions. TEST ONLY labels persist when an experimental draft is reimported, without inheriting permission to apply its old reporting rules. Summaries distinguish total transfers, transfers requiring tolerance/other validation, unresolved targets, group-associated source readings and true unmatched readings. Review retains raw selected column/value, signed source data, requirement/font provenance and the source-to-destination trace.
+
+Run the saved-cell regression journeys, including real generated PDF component evidence, with:
+
+```sh
+python -m pytest -q tests/test_reporting_conventions.py tests/test_decision_records.py tests/test_decision_workflow.py
+```
+
+Desktop selectors, Excel opening/recalculation/printing and operator review still need the manual Windows/macOS checks above. No completed-job pilot or production convention approval is claimed.
