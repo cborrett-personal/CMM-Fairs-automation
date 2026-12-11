@@ -4,7 +4,7 @@ Local, deterministic transfer of verified CMM measurements into a new draft Form
 
 The [blank A&M FAIR workbook](templates/am-fair-form3.xlsx) is available for layout and compatibility tests. Inspectors supply a job-specific copy with the drawing characteristics filled in. The importer saves a new workbook with verified measurements in Form 3 Results. Public measurement fixtures use synthetic data.
 
-This is a source-run, diameter-only tool for review. The AC12–AC15 slice adds the supplied blank template and GEOPAK repeat-mode report layout to PR1's baseline. It does not approve a FAIR. Read the [specification and numbered acceptance criteria](docs/spec.md), [original delivery plan](docs/delivery-plan.md) and [AC12–AC15 plan](docs/ac12-15-plan.md).
+This is a source-run tool for verified diameters and uniquely matched single distances. The AC12–AC15 slice adds the supplied blank template and GEOPAK repeat-mode report layout to PR1's baseline; AC16–AC19 adds the conservative Distance rule below. It does not approve a FAIR. Read the [specification and numbered acceptance criteria](docs/spec.md), [original delivery plan](docs/delivery-plan.md), [AC12–AC15 plan](docs/ac12-15-plan.md) and [single-distance plan](docs/superpowers/plans/2026-12-11-single-distance.md).
 
 ## Install for the synthetic trial
 
@@ -60,7 +60,7 @@ Desktop, CLI and workbook summaries count unresolved Form 3 targets separately f
 ## Supported scope
 
 - Discover the unique Form 3 worksheet and column/merged anchors using numbered headings. Sheet name and coordinates are not trusted. Neither synthetic layout represents a confirmed current A&M master.
-- Match explicit Dim No. to Char No. Numeric Char No. values use General or `0` display format. PR1 withholds all measurement writes for a Char No. formula that could hide a duplicate key; it preserves and identifies that formula. This differs from a supported header identity reference or an existing Result formula. Only validated Diameter, millimetre, nominal and tolerance pairs transfer, from Actual with printed precision retained.
+- Match explicit Dim No. to Char No. Numeric Char No. values use General or `0` display format. PR1 withholds all measurement writes for a Char No. formula that could hide a duplicate key; it preserves and identifies that formula. This differs from a supported header identity reference or an existing Result formula. Validated Diameter pairs and supported Distance pairs transfer from Actual with printed precision retained, after millimetre, nominal and tolerance checks.
 - Duplicate readings, conflicting types/specifications, missing Actual and unsupported conventions stay blank with reasons. Report order never resolves a match.
 - Conflicting document identity or malformed/incomplete measurement content blocks all measurement writes. A verified out-of-tolerance value still transfers and is flagged.
 - Require a common explicitly labelled drawing or part identifier. Discover labels and local value cells only above the validated Form 3 characteristic headings; body/footer labels cannot supply header identity. Header values can follow explicit simple cell references, including references to another worksheet. Each PDF measurement page must share a drawing or part identifier directly or through another page. Missing revision or serial warns. Ambiguous or unverified workbook identity values block transfer. Real-job identity policy needs Quality confirmation.
@@ -96,3 +96,14 @@ Reopen the saved drafts: Results G17 changes from text `10.0042` to `10.0064`; G
 A non-applicable FAIR serial paired with a numbered report serial needs an explicit same-article decision. Unprinted dimensional units need an explicit millimetre decision covering the workbook/report. The importer never infers either. Without them it saves a review-only workbook, retaining locally verified candidates and source references. This is a blocked replay, not successful real-job transfer.
 
 An already documented decision can be supplied through `--quality-decision path/to/private-decision.json`. The JSON contains `workbook_sha256`, `report_sha256`, `reference`, and optional `dimensional_units: "mm"` and `serial_pair: ["N/A", "SYN-ARTICLE-7"]` (synthetic example). Both fingerprints must match the exact inputs, including any Results-cleared working copy. A decision cannot override printed unit conflicts, different primary identifiers, ordinary serial conflicts, malformed parsing or ambiguous measurements. The reference and applied exceptions are recorded in CMM Review. Keep all real decision records and replay observations outside this repository.
+
+## Single-distance proof: AC16–AC19
+
+```sh
+python tools/generate_distance_demo.py --output-dir output/distance-demo
+python -m am_cmm transfer --form3 output/distance-demo/distance-candidate.xlsx --report output/distance-demo/distance.pdf --output output/distance-demo/draft.xlsx
+```
+
+The synthetic candidate journey keeps the original diameter in G17/J17 and adds Char 45's Actual `6.4148` as text in G22 with CMM in J22. The two Char 46 candidates leave G23/J23 blank. Existing text, zero and blank-display formula entries remain unchanged. See CMM Review for each source page, CMM line, Actual value and resolved destination. Generate a second directory with `--actual 6.4210` and rerun against the same source workbook to verify that the saved result follows the changed Actual.
+
+Only an explicit Distance family is supported: generic Distance or a single X/Y/Z axis. Axis-specific workbook types require that exact source axis. A strictly positive nominal must match without sign conversion, Actual must have no minus sign, and the printed Deviation must equal Actual minus nominal exactly. Missing/inconsistent/rounded Deviation, negative zero, negative nominal/Actual, compound requirements and repeated readings stay in review. This sign check applies only to Distance; the diameter rule is preserved. No value is taken from Error.

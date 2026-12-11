@@ -124,7 +124,7 @@ def run():
     transfer_button.grid(row=3, column=1, sticky="w", pady=(14, 0))
     open_button = ttk.Button(frame, text="Open draft", command=open_draft, state="disabled")
     open_button.grid(row=3, column=2, pady=(14, 0))
-    ttk.Label(frame, text="Machine-printed GEOPAK diameters only. A&M retains review and sign-off.").grid(
+    ttk.Label(frame, text="Verified GEOPAK diameters and single distances. A&M retains review and sign-off.").grid(
         row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
     workbook.trace_add("write", update)
     report.trace_add("write", update)

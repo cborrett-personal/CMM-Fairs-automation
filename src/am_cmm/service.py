@@ -1,15 +1,17 @@
-"""Deterministic diameter policy and the shared desktop/CLI transfer entry point."""
+"""Deterministic diameter/distance policy and shared transfer entry point."""
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from pathlib import Path
 import re
 
-RULE = "diameter-actual-mm-v2"
+RULE = "diameter-distance-actual-mm-v3"
 _NUMBER = r"\d+(?:\.\d+)?"
 _DECIMAL = re.compile(r"[+-]?\d+(?:\.\d+)?\Z")
+_DISTANCE_NUMBER = r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_DISTANCE_DECIMAL = re.compile(rf"[+-]?{_DISTANCE_NUMBER}\Z")
 
 
 @dataclass(frozen=True)
@@ -42,8 +44,48 @@ def diameter_requirement(text):
     return None
 
 
-def _decimal(token):
-    if not isinstance(token, str) or not _DECIMAL.fullmatch(token):
+def distance_requirement(text):
+    """Only a complete positive scalar distance; no diameter/instance symbols."""
+    text = text.strip().replace("−", "-")
+    prefix = rf"(?P<nom>{_DISTANCE_NUMBER})\s*"
+    bilateral = re.fullmatch(prefix + rf"±\s*(?P<tol>{_DISTANCE_NUMBER})", text)
+    unilateral = re.fullmatch(
+        prefix + rf"\+\s*(?P<upper>{_DISTANCE_NUMBER})\s*/\s*-\s*(?P<lower>{_DISTANCE_NUMBER})", text
+    )
+    if bilateral:
+        nom, tol = Decimal(bilateral["nom"]), Decimal(bilateral["tol"])
+        return (nom, tol.copy_negate(), tol) if nom > 0 else None
+    if unilateral:
+        nom = Decimal(unilateral["nom"])
+        return (nom, Decimal(unilateral["lower"]).copy_negate(), Decimal(unilateral["upper"])) if nom > 0 else None
+    return None
+
+
+def _measurement_kind(target_type, source_type):
+    target, source = (" ".join(label.strip().casefold().split()) for label in (target_type, source_type))
+    if target == source == "diameter":
+        return "diameter"
+    pattern = r"distance(?: ([xyz]))?"
+    target_axis, source_axis = re.fullmatch(pattern, target), re.fullmatch(pattern, source)
+    if target_axis and source_axis and (target_axis[1] is None or target_axis[1] == source_axis[1]):
+        return "distance"
+    return ""
+
+
+def _distance_sign_verified(rec, actual, nominal):
+    deviation = _decimal(rec.deviation, distance=True)
+    if actual < 0 or rec.actual.startswith("-") or nominal <= 0 or deviation is None:
+        return False
+    # All tokens use fixed decimal notation; allow enough precision for their
+    # exact subtraction rather than rounding through the ambient Decimal context.
+    with localcontext() as context:
+        context.prec = max(28, len(rec.actual) + len(rec.nominal) + len(rec.deviation) + 2)
+        return actual - nominal == deviation
+
+
+def _decimal(token, *, distance=False):
+    grammar = _DISTANCE_DECIMAL if distance else _DECIMAL
+    if not isinstance(token, str) or not grammar.fullmatch(token):
         return None
     try:
         value = Decimal(token)
@@ -107,6 +149,7 @@ def plan_transfer(form, report, *, quality_decision=None):
             continue
         reason = ""
         rec = candidates[0]
+        kind = _measurement_kind(target.type_label, rec.characteristic) if rec else ""
         if target.issue:
             reason = target.issue
         elif len(matches) > 1:
@@ -117,31 +160,44 @@ def plan_transfer(form, report, *, quality_decision=None):
             reason = "ANNOTATED_CHARACTERISTIC_REVIEW: a balloon-labelled typed reading or note also refers to this characteristic"
         elif elements[(rec.element_no, rec.characteristic.casefold())] > 1:
             reason = "REPEATED_ELEMENT: independent instance identity is unverified"
-        elif target.type_label.strip().casefold() != "diameter" or rec.characteristic.strip().casefold() != "diameter":
-            reason = "TYPE_CONFLICT_OR_UNSUPPORTED: only an explicit Diameter/Diameter pair can transfer"
+        elif not kind:
+            reason = "TYPE_CONFLICT_OR_UNSUPPORTED: require Diameter/Diameter or a supported Distance pair with verified axis"
         elif not getattr(rec, "is_scalar", True):
-            reason = "MULTI_COMPONENT_UNSUPPORTED: a diameter requires a scalar Actual"
+            reason = "MULTI_COMPONENT_UNSUPPORTED: a diameter or distance requires a scalar Actual"
         elif target.tooling_present and target.existing_tooling.strip().casefold() != "cmm":
             reason = "TOOLING_CONFLICT: existing Tooling is not CMM"
-        bounds = diameter_requirement(target.requirement)
+        bounds = (distance_requirement if kind == "distance" else diameter_requirement)(target.requirement)
         if not reason and bounds is None:
-            reason = "UNSUPPORTED_REQUIREMENT: complete diameter nominal/tolerance could not be verified"
+            reason = f"UNSUPPORTED_REQUIREMENT: complete positive {kind} nominal/tolerance could not be verified"
         evidence = ""
         if not reason:
             nominal, lower, upper = bounds
-            source_nominal, source_lower, source_upper = map(_decimal, (rec.nominal, rec.lower, rec.upper))
+            source_nominal, source_lower, source_upper = (
+                _decimal(token, distance=kind == "distance") for token in (rec.nominal, rec.lower, rec.upper)
+            )
+            source_actual = _decimal(rec.actual, distance=kind == "distance")
             if source_nominal != nominal:
                 reason = "NOMINAL_CONFLICT: source and Form 3 nominal differ or are missing"
             elif source_lower != lower or source_upper != upper:
                 reason = "TOLERANCE_CONFLICT: source and Form 3 bounds differ or are missing"
-            elif _decimal(rec.actual) is None:
+            elif source_actual is None:
                 reason = "ACTUAL_MISSING_OR_INVALID: Error is never substituted"
+            elif kind == "distance" and not _distance_sign_verified(rec, source_actual, source_nominal):
+                reason = "DISTANCE_SIGN_UNVERIFIED: require nonnegative Actual and exact printed Actual - Nominal = Deviation; no sign conversion"
             else:
-                actual = _decimal(rec.actual)
-                out = actual < nominal + lower or actual > nominal + upper
+                actual = source_actual
+                if kind == "distance":
+                    # The verified printed difference avoids rounding a limit
+                    # when a small tolerance is added to a large nominal.
+                    deviation = _decimal(rec.deviation, distance=True)
+                    out = deviation < lower or deviation > upper
+                else:
+                    out = actual < nominal + lower or actual > nominal + upper
                 status = "OUT_OF_TOLERANCE" if out else "WITHIN_LIMITS"
-                evidence = (f"LOCAL_DIAMETER_VERIFIED: Dim/Char, Diameter, scalar Actual; "
+                evidence = (f"LOCAL_{kind.upper()}_VERIFIED: Dim/Char, {kind.title()}, scalar Actual; "
                             f"nominal {rec.nominal}; lower {rec.lower}; upper {rec.upper}; {status}")
+                if kind == "distance":
+                    evidence += f"; SIGN_VERIFIED: nonnegative Actual; printed Deviation {rec.deviation} equals Actual - Nominal"
                 if issues:
                     unresolved += 1
                     verified_held += int(quality_pending_only)
@@ -197,7 +253,7 @@ def plan_transfer(form, report, *, quality_decision=None):
         f"{existing} existing retained; {oot} out of tolerance"
     )
     if verified_held:
-        summary += f"; {verified_held} locally verified diameter candidates held pending Quality"
+        summary += f"; {verified_held} locally verified measurement candidates held pending Quality"
     metadata = {
         "report": report.source, "report_sha256": report.sha256, "workbook_sha256": form.sha256,
         "rule": RULE, "identity": "BLOCKED" if issues else "MATCHED (see warnings)",

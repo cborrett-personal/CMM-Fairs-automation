@@ -7,7 +7,7 @@ from zipfile import BadZipFile
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Transfer verified CMM diameters to a new draft Form 3")
+    parser = argparse.ArgumentParser(description="Transfer verified CMM diameters and single distances to a new draft Form 3")
     commands = parser.add_subparsers(dest="command")
     command = commands.add_parser("transfer", help="Transfer two local files without opening a desktop window")
     command.add_argument("--form3", required=True, type=Path, help="Partially populated Form 3 XLSX")

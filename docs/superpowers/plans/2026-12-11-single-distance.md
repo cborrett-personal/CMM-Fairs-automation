@@ -34,11 +34,11 @@
 
 **Interfaces:** Existing `transfer(form3_path, pdf_path, output_path, *, quality_decision=None)` and `Measurement.deviation`; add distance requirement/type/sign helpers within service, without changing writer/parser APIs.
 
-- [ ] Update specification before tests/code.
-- [ ] Add synthetic fixture generator and failing end-to-end journey first. Expect one retained diameter, one new distance, repeated distance blank, existing results unchanged. Run the new test and observe missing distance transfer.
-- [ ] Implement the minimal Distance path using positive matching nominal, complete tolerance, supported axis pair, scalar Actual and exact printed Deviation consistency. Version the rule; preserve diameter checks.
-- [ ] Test all Review Focus conditions through normal transfer, both fixture layouts, changed Actual/Deviation and a repeat-mode report. Assert actual saved cells, type, trace, hashes and unchanged ZIP payloads.
-- [ ] Run focused tests, then full suite. Commit source and synthetic material only.
+- [x] Update specification before tests/code.
+- [x] Add synthetic fixture generator and failing end-to-end journey first. Expect one retained diameter, one new distance, repeated distance blank, existing results unchanged. Run the new test and observe missing distance transfer.
+- [x] Implement the minimal Distance path using positive matching nominal, complete tolerance, supported axis pair, scalar Actual and exact printed Deviation consistency. Version the rule; preserve diameter checks.
+- [x] Test all Review Focus conditions through normal transfer, both fixture layouts, changed Actual/Deviation and a repeat-mode report. Assert actual saved cells, type, trace, hashes and unchanged ZIP payloads.
+- [x] Run focused tests, then full suite. Commit source and synthetic material only.
 
 ### Task 2: Private replay and review delivery
 
@@ -46,7 +46,16 @@
 
 **Interfaces:** Unchanged CLI/transfer API and existing private exact-input TEST ONLY assumption record.
 
-- [ ] Reopen before/after importer outputs. Compare dynamically discovered result/tooling cells and counts; retain previous diameter evidence.
-- [ ] Run no-assumption control; confirm zero writes and unchanged original/test input hashes. Keep notice active and all private evidence local.
-- [ ] Independent branch review; resolve material findings with failing regressions and full-suite verification.
+- [x] Reopen before/after importer outputs. Compare dynamically discovered result/tooling cells and counts; retain previous diameter evidence.
+- [x] Run no-assumption control; confirm zero writes and unchanged original/test input hashes. Keep notice active and all private evidence local.
+- [x] Independent branch review; resolve material findings with failing regressions and full-suite verification.
 - [ ] Open a new draft PR targeting PR #2, synthetic reproduction command and AC mapping included. Leave existing PRs open; report private output and counts only in chat/local evidence.
+
+## Execution evidence
+
+- Baseline: 191 tests passed on PR #2 before implementation.
+- RED: the new synthetic journey expected two transfers but observed one before the matcher changed; the new distance remained blank.
+- Focused verification: 71 distance tests passed after implementation/review fixes, using the normal importer for saved-workbook journeys.
+- Review fixes: exact distance offset negation and context-independent limit flags, parser-supported fixed decimals, desktop scope text, and a typed-annotation journey. Numeric findings reproduced RED before fixes and passed afterward.
+- The private replay and no-assumption control were verified locally; job-specific evidence and outputs are intentionally absent here.
+- Final verification: `python -m pytest -q --tb=short` — 262 passed; `git diff --check` passed.
