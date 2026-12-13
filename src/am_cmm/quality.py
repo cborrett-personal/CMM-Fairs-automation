@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 import re
 
+from .instances import InstanceMapping, load_instance_mappings, validate_instance_mappings
+
+
 @dataclass(frozen=True)
 class QualityDecision:
     workbook_sha256: str
@@ -16,6 +19,7 @@ class QualityDecision:
     form_result_fallbacks: tuple[str, ...] = ()
     historical_metric_columns: tuple[tuple[str, str], ...] = ()
     reference_nominals: bool = False
+    instance_mappings: tuple[InstanceMapping, ...] = ()
 
     def __post_init__(self):
         if any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
@@ -55,17 +59,29 @@ class QualityDecision:
             or any(not isinstance(v, str) or not v.strip() for v in self.serial_pair)
         ):
             raise ValueError("Quality serial_pair must contain the exact FAIR and report serials")
-        if self.dimensional_units is None and self.serial_pair is None and not reporting and self.purpose != 'test-only':
+        validate_instance_mappings(self.instance_mappings)
+        if (self.dimensional_units is None and self.serial_pair is None and not reporting
+                and not self.instance_mappings and self.purpose != 'test-only'):
             raise ValueError("Quality decision must record at least one confirmed convention")
 
     def validate_fingerprints(self, workbook_sha256, report_sha256):
         if (self.workbook_sha256, self.report_sha256) != (workbook_sha256, report_sha256):
             raise ValueError("Quality decision fingerprint does not match these exact input files")
 
+def _unique_json_fields(pairs):
+    fields = {}
+    for name, value in pairs:
+        if name in fields:
+            raise ValueError(f"Duplicate JSON field {name!r} in Quality decision")
+        fields[name] = value
+    return fields
+
+
 def load_quality_decision(path: Path) -> QualityDecision:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_json_fields)
     allowed = {"workbook_sha256", "report_sha256", "reference", "dimensional_units", "serial_pair",
-               "purpose", "distance_reporting", "form_result_fallbacks", "historical_metric_columns", "reference_nominals"}
+               "purpose", "distance_reporting", "form_result_fallbacks", "historical_metric_columns", "reference_nominals",
+               "instance_mappings"}
     if not isinstance(data, dict) or set(data) - allowed:
         raise ValueError("Unrecognized Quality decision fields")
     if data.get("serial_pair") is not None:
@@ -84,6 +100,8 @@ def load_quality_decision(path: Path) -> QualityDecision:
             data['historical_metric_columns'] = tuple(tuple(pair) for pair in value)
         else:
             raise ValueError('Historical metric rules must be a JSON object')
+    if 'instance_mappings' in data:
+        data['instance_mappings'] = load_instance_mappings(data['instance_mappings'])
     try:
         return QualityDecision(**data)
     except TypeError as error:
