@@ -5,11 +5,14 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from pathlib import Path
+import json
 import re
+
+from .instances import resolve_instance_mappings
 
 from .annotations import inventory_annotations, supports_printed_value
 
-RULE = "scalar-reporting-mm-v7"
+RULE = "instance-mapping-mm-v8"
 _ANNOTATION_COLLISION = (
     "ANNOTATION_SOURCE_COLLISION: ANNOTATED_CHARACTERISTIC_REVIEW: "
     "both a machine reading and balloon text refer to this characteristic"
@@ -39,6 +42,7 @@ class TransferOutcome:
     validation_review_count: int = 0
     instance_mapping_review_count: int = 0
     coverage: dict[str, int | str] = field(default_factory=dict)
+    instance_mapping_errors: int = 0
 
 
 def diameter_requirement(text):
@@ -341,6 +345,7 @@ def plan_transfer(form, report, *, quality_decision=None):
 
     from .quality import document_checks
     issues, warnings, common = document_checks(form, report, quality_decision)
+    mappings = resolve_instance_mappings(form, report, getattr(quality_decision, "instance_mappings", ()))
     policy_test_only = quality_decision is not None and quality_decision.purpose == "test-only"
     test_only = policy_test_only or getattr(form, "test_only", False)
     if getattr(form, "test_only", False):
@@ -360,6 +365,9 @@ def plan_transfer(form, report, *, quality_decision=None):
             suffix_candidates[suffix[1]].append(target.char_no)
         matches = (by_explicit_name.get((suffix[1], target.char_no.casefold()), [])
                    if suffix else by_dim.get(target.char_no, []))
+        if target.char_no in mappings.machine:
+            source_index = mappings.machine[target.char_no]
+            matches = [(source_index, report.records[source_index])]
         associations.append(matches)
         for source_index, _ in matches:
             claims[source_index].add(target_index)
@@ -389,17 +397,22 @@ def plan_transfer(form, report, *, quality_decision=None):
         matches = associations[target_index]
         suffix = re.fullmatch(r"([0-9]+)[A-Za-z]", target.char_no)
         base = suffix[1] if suffix else target.char_no
-        text_matches = annotation_inventory.by_characteristic.get(base, ())
+        mapping_error = mappings.errors.get(base)
+        mapped_text = mappings.annotations.get(target.char_no)
+        text_matches = ((mapped_text,) if mapped_text is not None
+                        else annotation_inventory.by_characteristic.get(base, ()))
         if text_matches:
             associated_annotations.update(text_matches)
             payload_index = text_matches[0] if len(text_matches) == 1 else None
             token = annotation_inventory.payloads[payload_index].text if payload_index is not None else ""
             balloon = f"#BUB_{base}"
             reasons = []
+            if mapping_error:
+                reasons.append(f"INSTANCE_MAPPING_ERROR: {mapping_error}")
             if by_dim.get(base):
                 reasons.append(_ANNOTATION_COLLISION)
             candidate_targets = ""
-            if suffix:
+            if suffix and mapped_text is None:
                 grouped_annotations.update(text_matches)
                 candidate_targets = ", ".join(dict.fromkeys(suffix_candidates[base]))
                 reasons.append(f"ANNOTATION_INSTANCE_MAPPING_UNVERIFIED: balloon {balloon} "
@@ -430,6 +443,8 @@ def plan_transfer(form, report, *, quality_decision=None):
                     reason = "ANNOTATION_REPORTED_VALUE; REQUIREMENT_VALIDATION_PENDING"
                     evidence = ("ANNOTATION_REPORTED_VALUE: exact balloon and Char No.; REQUIREMENT_VALIDATION_PENDING; "
                                 "nominal, tolerances, annotation units and conformity pending independent review")
+                    if mapped_text is not None:
+                        evidence = evidence.replace('exact balloon and Char No.', 'exact balloon and resolved instance assignment')
                     evidence += ("; existing Tooling preserved" if target.tooling_present
                                  else "; TOOLING_NOT_VERIFIED: blank Tooling preserved")
                     evidence += "; document identity and dimensional-unit policy checked"
@@ -451,7 +466,7 @@ def plan_transfer(form, report, *, quality_decision=None):
                 rows.append(_review(form, report, target=target, rec=rec, rec_index=rec_index,
                                     status=status, reason=reason, candidate_targets=candidate_targets))
             continue
-        note_only = (_normalized_characteristic(target.type_label) == "note" and not target.issue and not matches
+        note_only = (_normalized_characteristic(target.type_label) == "note" and not target.issue and not mapping_error and not matches
                      and not (suffix and suffix[1] in group_refs))
         if note_only:
             note_rows += 1
@@ -465,8 +480,12 @@ def plan_transfer(form, report, *, quality_decision=None):
             existing += 1
             for rec_index, rec in candidates:
                 reason = _EXISTING
+                if mapping_error:
+                    reason += f"; INSTANCE_MAPPING_ERROR: {mapping_error}"
                 if rec_index is not None:
-                    if len(claims[rec_index]) > 1:
+                    if mapping_error:
+                        pass
+                    elif len(claims[rec_index]) > 1:
                         reason += "; " + _OWNERSHIP_CONFLICT
                     elif len(matches) > 1:
                         reason += "; " + _AMBIGUOUS_DIM
@@ -489,6 +508,8 @@ def plan_transfer(form, report, *, quality_decision=None):
         geometry = kind in {"parallelism", "perpendicularity", "position", "concentricity"}
         if target.issue:
             reason = target.issue
+        elif mapping_error:
+            reason = f"INSTANCE_MAPPING_ERROR: {mapping_error}"
         elif target_index in ownership_collisions:
             reason = _OWNERSHIP_CONFLICT
         elif len(matches) > 1:
@@ -586,6 +607,26 @@ def plan_transfer(form, report, *, quality_decision=None):
         rows.append(_review(form, report, status="BLOCKED", reason=issue))
     for warning in warnings:
         rows.append(_review(form, report, status="WARNING", reason=warning))
+    for parent, error in mappings.errors.items():
+        row = _review(form, report, status="MAPPING_ERROR", reason=f"INSTANCE_MAPPING_ERROR: parent {parent}: {error}")
+        row["Char No."] = parent
+        rows.append(row)
+    mapping_assignments = []
+    for target, evidence in mappings.evidence.items():
+        source_index = (mappings.machine[target] + 1 if evidence.source_kind == "machine"
+                        else mappings.annotations[target])
+        assignment = {"target": target, "source_index": source_index,
+                      "parent": evidence.parent, "policy": evidence.policy,
+                      "reference": evidence.reference, "source_kind": evidence.source_kind}
+        mapping_assignments.append(assignment)
+        for row in rows:
+            key = "Source record" if evidence.source_kind == "machine" else "Source annotation"
+            if row.get("Char No.") == target and row.get(key) == source_index and row.get("Destination"):
+                row.update({"Instance mapping": evidence.policy, "Mapping parent": evidence.parent,
+                            "Mapping reference": evidence.reference})
+                row["Validation"] = row.get("Validation", "") + (
+                    f"; INSTANCE_MAPPING_APPLIED: {evidence.policy}; parent {evidence.parent}; reference {evidence.reference}"
+                )
     unmatched_count = len(unmatched)
     instance_mapping_count = len(group_sources) + len(grouped_annotations - copied_annotations - retained_annotations)
     source_total = len(report.records) + len(annotation_inventory.payloads)
@@ -596,7 +637,7 @@ def plan_transfer(form, report, *, quality_decision=None):
     target_existing = existing - existing_notes
     target_blank = target_total - transferred - target_existing
     coverage = {
-        "status": "COMPLETE" if source_copied == source_total and transferred == target_total and not issues else "INCOMPLETE",
+        "status": "COMPLETE" if source_copied == source_total and transferred == target_total and not issues and not mappings.errors else "INCOMPLETE",
         "machine_records": len(report.records),
         "annotation_payloads": len(annotation_inventory.payloads),
         "source_total": source_total,
@@ -627,6 +668,8 @@ def plan_transfer(form, report, *, quality_decision=None):
         summary += f"; {instance_mapping_count} source readings associated with a family but instance mapping unverified"
     if test_only:
         summary = "TEST ONLY — Quality confirmation pending; " + summary
+    if mappings.errors:
+        summary += f"; {len(mappings.errors)} instance mapping rule errors"
     summary += (
         f" | Coverage {coverage['status']} — {source_total} source items "
         f"({coverage['machine_records']} machine records, {coverage['annotation_payloads']} balloon text payloads), "
@@ -644,6 +687,8 @@ def plan_transfer(form, report, *, quality_decision=None):
         "tolerance_review": str(tolerance_review),
         "test_only": str(test_only).lower(), "validation_review": str(validation_review),
         "instance_mapping_review": str(instance_mapping_count),
+        "instance_mapping_errors": str(len(mappings.errors)),
+        "instance_mapping_assignments": json.dumps(mapping_assignments, sort_keys=True),
         **{f"coverage_{key}": str(value) for key, value in coverage.items()},
     }
     notes = [f"{len(annotations)} raw report annotations are traceable in CMM Review."] if annotations else []
@@ -682,6 +727,7 @@ def transfer(form3_path, pdf_path, output_path, *, quality_decision=None):
         test_only=plan.metadata["test_only"] == "true",
         validation_review_count=int(plan.metadata["validation_review"]),
         instance_mapping_review_count=int(plan.metadata["instance_mapping_review"]),
+        instance_mapping_errors=int(plan.metadata["instance_mapping_errors"]),
         coverage={key.removeprefix("coverage_"): value if key == "coverage_status" else int(value)
                   for key, value in plan.metadata.items() if key.startswith("coverage_")},
     )

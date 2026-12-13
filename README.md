@@ -187,3 +187,43 @@ Repeated instances and machine/text collisions stay blank. Numeric zero and the 
 The demo reports **7 copied source items out of 20**, with **18 measurement targets: 7 newly written, 5 existing populated and 6 blank**; one note row is identified separately. Coverage remains **INCOMPLETE**. Retained existing values are unverified, not new transfers. Coverage counts source identities once even when multiple evidence rows refer to them. Quality/validation obligations remain separate from coverage status.
 
 Generate a second directory with `--actual 6.4210` and rerun against the original synthetic workbook; the saved G22/F22 follows the changed PDF token. Run `python -m pytest -q tests/test_balloon_text_transfer.py tests/test_annotation_policy.py tests/test_source_coverage.py` for saved-cell, ambiguity, blocker and count checks, then `python -m pytest -q` for the whole suite.
+
+## Explicit instance-mapping trial: AC43–AC49
+
+Repeated parent balloons can now reach lettered rows when an exact-input decision record documents their meaning. Without a rule they retain the existing review behavior. The optional JSON record is selected in the desktop window or passed as `--quality-decision`; it is tied to both input hashes and cannot be reused after either input changes.
+
+Two policies are available. `explicit` / `physical-locations` binds each machine target to its exact printed element number, complete element name and characteristic, or binds a text target to a PDF page and visual line. `report-order` / `result-slots` explicitly authorizes contiguous A…N slots in printed PDF page/visual-line order. Program line numbers, parser order and measured values never establish that order. Every rule needs a documented reference. A `quality` record asserts documented approval; an experimental `test-only` record labels the output TEST ONLY. No private instance convention is enabled by this synthetic demonstration.
+
+```mermaid
+flowchart LR
+  S[Repeated source group] --> M[Exact-input instance rule]
+  M --> V[Existing measurement checks]
+  V --> W[Draft Results and review trace]
+  M -->|Missing or invalid rule| R[Group stays for review]
+  V -->|Unverified measurement| R
+```
+
+Generate the invented two-page report, both workbook layouts and their complete JSON records, then use the normal importer:
+
+```sh
+python -m tools.generate_instance_mapping_demo --output-dir output/instance-demo
+python -m am_cmm transfer --form3 output/instance-demo/instance-candidate.xlsx --report output/instance-demo/report.pdf --quality-decision output/instance-demo/mapping-candidate.json --output output/instance-demo/TEST_ONLY-draft-candidate.xlsx
+python -m am_cmm transfer --form3 output/instance-demo/instance-v512.xlsx --report output/instance-demo/report.pdf --quality-decision output/instance-demo/mapping-v512.json --output output/instance-demo/TEST_ONLY-draft-v512.xlsx
+```
+
+Open the saved drafts in Excel and check:
+
+| Characteristic | Candidate Results / Tooling | v5.12-like Results / Tooling | Evidence |
+| --- | --- | --- | --- |
+| 12 | G17 `10.0042` / J17 `CMM` | F17 `10.0042` / I17 `CMM` | Existing diameter rule |
+| 281A | G18 `7.0021` / J18 `CMM` | F18 `7.0021` / I18 `CMM` | Explicit left feature; printed second |
+| 281B | G22 `7.0062` / J22 `CMM` | F22 `7.0062` / I22 `CMM` | Explicit right feature; printed first |
+| 282A | G23 `2.0060` / J23 blank | F23 `2.0060` / I23 blank | First documented text slot |
+| 282B | G24 `2.0040` / J24 blank | F24 `2.0040` / I24 blank | Second documented text slot |
+| 283 | G25 `1.0020` / J25 `CMM` | F25 `1.0020` / I25 `CMM` | Unrelated distance rule |
+
+All six source items copy; text results retain pending requirement/unit/conformity validation and no inferred Tooling. Three existing entries, including zero and a formula, remain untouched. Coverage is still INCOMPLETE because those populated entries have not been independently verified. CMM Review adds Instance mapping, Mapping parent and Mapping reference alongside each source/destination trace.
+
+The generated JSON shows the full schema. `instance_mappings` is a list of rules with `parent`, `source_kind`, `policy`, `suffix_semantics`, `targets`, `reference` and, for explicit rules, `bindings`. Machine bindings use `target`, `element_no`, `element_name`, `characteristic`; text bindings use `target`, `pdf_page`, `visual_line`. Entire source and target groups must be covered exactly once. Count mismatches, missing selectors, competing source kinds, duplicate destinations and contradictions with printed complete instance names hold the affected group; unrelated groups can still transfer. No broadcast is supported. Input-specific text positions require fresh confirmation for a changed report.
+
+Run without `--quality-decision` to confirm only the two unrelated unsuffixed machine results transfer. Run `python -m pytest -q tests/test_instance_rules.py tests/test_instance_mapping_transfer.py` for saved-cell, changed-source, mapping corruption and blocker checks, then `python -m pytest -q` for the full suite. Excel display, printing, recalculation and desktop picker checks remain manual. A&M must still confirm whether its suffixes mean fixed physical locations or result slots before this capability is applied to that job.

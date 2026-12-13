@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from decimal import Context, Decimal, InvalidOperation, ROUND_DOWN
 from hashlib import sha256
 from io import BytesIO
+import json
 import os
 import math
 from pathlib import Path
@@ -76,6 +77,7 @@ _REVIEW_HEADERS = (
     'Source Actual', 'Source Deviation', 'Source Error', 'Axis', 'Detail axis', 'Detail nominal', 'Detail Actual',
     'FAIR requirement', 'Candidate targets',
     'Source kind', 'Source annotation', 'Balloon label', 'Tooling destination',
+    'Instance mapping', 'Mapping parent', 'Mapping reference',
 )
 
 
@@ -937,17 +939,86 @@ def _write_cells(sheet, writes):
         _with_text(cell, value)
 
 
+def _mapped_assignment(plan, target, row):
+    suffix = re.fullmatch(r'([0-9]+)[A-Z]', target.char_no)
+    if not suffix or row.get('Mapping parent') != suffix[1]:
+        return False
+    if (row.get('Status') not in {'TRANSFERRED', 'TRANSFERRED_REVIEW_REQUIRED'}
+            or row.get('Char No.') != target.char_no
+            or row.get('Report SHA256') != plan.metadata.get('report_sha256')
+            or row.get('Value written') != plan.writes.get(target.results_cell)):
+        return False
+    kind = row.get('Source kind')
+    source_kind = {'Balloon text': 'balloon-text', 'Machine record': 'machine'}.get(kind)
+    source_index = row.get('Source annotation' if kind == 'Balloon text' else 'Source record')
+    if source_kind is None or type(source_index) is not int or source_index < 1:
+        return False
+    if kind == 'Balloon text' and row.get('Balloon label') != '#BUB_' + suffix[1]:
+        return False
+    if kind == 'Machine record' and row.get('CMM Dim No.') != suffix[1]:
+        return False
+    if (row.get('Instance mapping') not in {'explicit', 'report-order'}
+            or not isinstance(row.get('Mapping reference'), str) or not row['Mapping reference'].strip()):
+        return False
+    try:
+        assignments = json.loads(plan.metadata.get('instance_mapping_assignments', '[]'))
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(assignments, list):
+        return False
+    expected = {'target': target.char_no, 'source_index': source_index,
+                'source_kind': source_kind, 'parent': suffix[1],
+                'policy': row['Instance mapping'], 'reference': row['Mapping reference']}
+    matches = [assignment for assignment in assignments
+               if isinstance(assignment, dict) and assignment.get('target') == target.char_no]
+    return matches == [expected] and type(matches[0].get('source_index')) is int
+
+
 def _validate_writes(plan, form):
     if not plan.writes:
         return
     if (form.issues or plan.metadata.get('status') == 'BLOCKED' or not form.sheet_path
             or (plan.sheet_path, plan.sheet_name) != (form.sheet_path, form.sheet_name)):
         raise ValueError('The draft plan cannot write to an unresolved or blocked Form 3')
+    try:
+        assignments = json.loads(plan.metadata.get('instance_mapping_assignments', '[]'))
+    except (ValueError, TypeError) as error:
+        raise ValueError('The draft plan contains invalid instance mapping evidence') from error
+    if not isinstance(assignments, list) or any(not isinstance(item, dict) for item in assignments):
+        raise ValueError('The draft plan contains invalid instance mapping evidence')
+    mapped_targets, mapped_sources = set(), set()
+    fields = {'target', 'source_index', 'source_kind', 'parent', 'policy', 'reference'}
+    for item in assignments:
+        if (set(item) != fields
+                or not isinstance(item['target'], str) or not re.fullmatch(r'[0-9]+[A-Z]', item['target'])
+                or item['parent'] != item['target'][:-1]
+                or type(item['source_index']) is not int or item['source_index'] < 1
+                or item['source_kind'] not in ('machine', 'balloon-text')
+                or item['policy'] not in ('explicit', 'report-order')
+                or not isinstance(item['reference'], str) or not item['reference'].strip()):
+            raise ValueError('The draft plan contains invalid instance mapping evidence')
+        source = (item['source_kind'], item['source_index'])
+        if item['target'] in mapped_targets or source in mapped_sources:
+            raise ValueError('The draft plan contains conflicting instance mapping evidence')
+        mapped_targets.add(item['target'])
+        mapped_sources.add(source)
     allowed = set()
     for target in form.targets:
         if target.issue or target.results_present or target.results_cell not in plan.writes:
             continue
         prefix = "'" + form.sheet_name.replace("'", "''") + "'!"
+        destination_rows = [row for row in plan.review_rows if row.get('Destination') == prefix + target.results_cell]
+        mapped_rows = [row for row in destination_rows
+                       if any(row.get(field) for field in ('Instance mapping', 'Mapping parent', 'Mapping reference'))]
+        if target.char_no in mapped_targets and len(mapped_rows) != 1:
+            continue
+        if mapped_rows and (len(mapped_rows) != 1 or not _mapped_assignment(plan, target, mapped_rows[0])):
+            continue
+        if (re.fullmatch(r'[0-9]+[A-Z]', target.char_no) and not mapped_rows
+                and (len(destination_rows) != 1
+                     or destination_rows[0].get('Source kind') != 'Machine record'
+                     or str(destination_rows[0].get('Element name', '')).casefold() != target.char_no.casefold())):
+            continue
         text_rows = [row for row in plan.review_rows
                      if row.get('Source kind') == 'Balloon text'
                      and row.get('Destination') == prefix + target.results_cell]
@@ -967,7 +1038,8 @@ def _validate_writes(plan, form):
                     and row.get('Char No.') == target.char_no
                     and row.get('Source column') == 'Balloon text'
                     and type(row.get('Source annotation')) is int and row['Source annotation'] > 0
-                    and row.get('Balloon label') == '#BUB_' + target.char_no
+                    and (row.get('Balloon label') == '#BUB_' + target.char_no
+                         or _mapped_assignment(plan, target, row))
                     and row.get('Source value') == row.get('Value written') == plan.writes[target.results_cell]
                     and row.get('Report SHA256') == plan.metadata.get('report_sha256')
                     and row.get('Tooling destination') == prefix + target.tooling_cell
@@ -997,7 +1069,7 @@ def _review_xml(plan, source_name):
     worksheet.setAttributeNS(_XMLNS, 'xmlns', _MAIN)
     cols = _add(worksheet, 'cols')
     for index, width in enumerate((24, 12, 32, 18, 60, 30, 12, 12, 14, 14, 18, 14, 52, 18, 28, 20, 12, 14, 24,
-                                   18, 18, 18, 12, 12, 18, 18, 48, 36, 20, 16, 16, 32), 1):
+                                   18, 18, 18, 12, 12, 18, 18, 48, 36, 20, 16, 16, 32, 18, 16, 40), 1):
         col = _add(cols, 'col')
         col.setAttribute('min', str(index))
         col.setAttribute('max', str(index))
