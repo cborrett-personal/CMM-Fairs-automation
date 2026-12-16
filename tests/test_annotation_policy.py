@@ -164,7 +164,6 @@ def test_complete_chamfer_is_not_broadcast_to_suffix_targets():
     ("Distance", "-0.000"),
     ("Diameter", "-0.500"),
     ("Radius", "−0.000"),
-    ("Distance", "PASS"),
     ("Distance", "1.000 X 45°"),
     ("Distance", "1.23 mm"),
     ("Distance X", "1.23"),
@@ -255,3 +254,12 @@ def test_local_target_issue_remains_in_effect_for_supported_text():
     [review] = [row for row in plan.review_rows if row["Char No."] == "42"]
     assert "UNVERIFIED_REQUIREMENT_FORMAT" in review["Reason"]
     assert "ANNOTATION_" in review["Reason"]
+
+
+def test_unique_printed_pass_is_a_highlighted_reported_group_verdict():
+    plan=plan_transfer(*form_report([target()],payload("PASS")))
+    assert plan.writes=={"G17":"PASS","J17":"N/A"}
+    assert set(plan.highlights)=={"G17","J17"}
+    [row]=[row for row in plan.review_rows if row["Char No."]=="42"]
+    assert row["Group verdict"]=="PASS" and row["Group targets"]=="42"
+    assert "REPORTED_GROUP_PASS" in row["Reason"] and "ENGINEER_REVIEW_REQUIRED" in row["Reason"]

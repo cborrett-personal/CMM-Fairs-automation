@@ -43,6 +43,11 @@ _HEADINGS = {
     '9results': 'results', '10designedqualifiedtooling': 'tooling',
 }
 _ROLES = tuple(dict.fromkeys(_HEADINGS.values()))
+_OPTIONAL_HEADINGS = {
+    '11nonconformancenumber': 'nonconformance', '11nonconformanceno': 'nonconformance',
+    '12additionalcomments': 'comments', '12comments': 'comments',
+}
+_HIGHLIGHT = 'FFFFF2CC'
 _METADATA_LABELS = {
     'drawingno': 'drawing', 'drawingnumber': 'drawing',
     'partno': 'part', 'partnumber': 'part',
@@ -77,8 +82,17 @@ _REVIEW_HEADERS = (
     'Source Actual', 'Source Deviation', 'Source Error', 'Axis', 'Detail axis', 'Detail nominal', 'Detail Actual',
     'FAIR requirement', 'Candidate targets',
     'Source kind', 'Source annotation', 'Balloon label', 'Tooling destination',
-    'Instance mapping', 'Mapping parent', 'Mapping reference',
+    'Instance mapping', 'Mapping parent', 'Mapping reference', 'Group verdict', 'Group targets',
 )
+
+
+@dataclass(frozen=True)
+class InspectionCell:
+    role: str
+    cell: str
+    value: object = None
+    present: bool = False
+    issue: str = ''
 
 
 @dataclass(frozen=True)
@@ -94,6 +108,12 @@ class Target:
     tooling_present: bool
     issue: str = ''
     requirement_evidence: str = ''
+    inspection_cells: tuple[InspectionCell, ...] = ()
+
+
+def inspection_fields(target):
+    return (InspectionCell('tooling', target.tooling_cell, target.existing_tooling,
+                           target.tooling_present, target.issue), *target.inspection_cells)
 
 
 @dataclass(frozen=True)
@@ -117,6 +137,7 @@ class DraftPlan:
     review_rows: tuple[dict[str, object], ...]
     metadata: dict[str, str]
     messages: tuple[str, ...]
+    highlights: tuple[str, ...] = ()
 
 
 def _elements(parent, local=None):
@@ -332,6 +353,7 @@ class _Package:
         self.style_fonts = ['']
         self.rich_strings = set()
         self.dxf_display_changes = []
+        self.styles_root = self.styles_path = None
         for rel in relationships:
             kind = rel.getAttribute('Type')
             if kind == f'{_DOC_REL}/sharedStrings':
@@ -340,7 +362,11 @@ class _Package:
                 strings = [_excel_text(entry) for entry in entries]
                 self.rich_strings = {index for index, entry in enumerate(entries) if _first(entry, 'r') is not None}
             elif kind == f'{_DOC_REL}/styles':
-                node = _document(archive, _related_path(_WORKBOOK, rel), _MAIN, 'styleSheet')
+                if self.styles_root is not None:
+                    raise ValueError('Multiple XLSX style parts are unsupported')
+                self.styles_path = _related_path(_WORKBOOK, rel)
+                node = _document(archive, self.styles_path, _MAIN, 'styleSheet')
+                self.styles_root = node
                 dxfs = _first(node, 'dxfs')
                 if dxfs is not None:
                     self.dxf_display_changes = [
@@ -857,7 +883,71 @@ def _targets(package, sheet, header, columns):
         issues.append(f'OVERLAPPING_RESULTS_TOOLING: {", ".join(overlaps)}')
     targets = [replace(target, issue=target.issue or 'SHARED_TOOLING_DESTINATION: multiple characteristics share Tooling')
                if tooling_counts[target.tooling_cell] > 1 else target for target in targets]
-    return tuple(targets), issues
+    return _optional_inspection_fields(package, sheet, header, columns, targets), issues
+
+
+
+def _optional_inspection_fields(package, sheet, header, columns, targets):
+    """Auxiliary fields never establish or invalidate the core Form 3 layout."""
+    headings = defaultdict(list)
+    boundaries, numbered_fields = [], []
+    for point in sorted(sheet.cells):
+        value = sheet.value(point)
+        bounds = sheet.bounds(point)
+        if point != bounds.corner or not (point[0] <= header <= bounds.end[0]):
+            continue
+        label = _normal(value)
+        if _NUMBERED_FIELD.match(label):
+            boundaries.append(bounds)
+            numbered_fields.append((int(re.match(r'[0-9]+', label)[0]), bounds))
+        role = _OPTIONAL_HEADINGS.get(label)
+        if role:
+            headings[role].append((point, bounds))
+    heading_issues = {}
+    for role, number in (('nonconformance', 11), ('comments', 12)):
+        if len(headings[role]) != 1:
+            continue
+        _, area = headings[role][0]
+        # A recognized label cannot relocate an inspection field into the
+        # accountability columns or reverse the numbered inspection order.
+        if any((other_number < number and other.end[1] >= area.corner[1])
+               or (other_number > number and other.corner[1] <= area.end[1])
+               or (other_number == number and other != area)
+               for other_number, other in numbered_fields if other != area):
+            heading_issues[role] = f'INSPECTION_DESTINATION_UNVERIFIED: {role} heading is outside verified numbered inspection order'
+    fields = []
+    for target in targets:
+        row = _coordinate(target.results_cell)[0]
+        optional = []
+        for role in ('nonconformance', 'comments'):
+            choices = headings[role]
+            issue = heading_issues.get(role, '')
+            if len(choices) != 1:
+                issue = f'INSPECTION_DESTINATION_UNVERIFIED: {role} heading missing or ambiguous'
+                optional.append(InspectionCell(role, '', issue=issue))
+                continue
+            heading, heading_range = choices[0]
+            style = _effective_style(sheet, heading)
+            if (_first(sheet.cells.get(heading), 'f') is not None
+                    or any(area.covers(heading) for area in sheet.formula_ranges)
+                    or not (0 <= style < len(package.number_formats) and package.number_formats[style] in {0, 49})
+                    or _conditional_display_issue(package, sheet, heading)):
+                issue = f'INSPECTION_DESTINATION_UNVERIFIED: {role} heading display is unverified'
+            point = (row, heading[1])
+            area = sheet.bounds(point)
+            if (area.corner != point or area.end[0] != row or heading_range.end[0] >= row
+                    or any(area.shares_column(other) for other in boundaries if other != heading_range)
+                    or any(control.covers(area.corner) for control in sheet.formula_ranges)):
+                issue = f'INSPECTION_DESTINATION_UNVERIFIED: {role} destination overlaps or is shared/formula-controlled'
+            value = sheet.value(area.corner)
+            optional.append(InspectionCell(role, _address(area.corner), value, value is not None, issue))
+        fields.append(replace(target, inspection_cells=tuple(optional)))
+    owners = Counter(field.cell for target in fields for field in target.inspection_cells if field.cell)
+    core = {cell for target in targets for cell in (target.results_cell, target.tooling_cell)}
+    return tuple(replace(target, inspection_cells=tuple(
+        replace(field, issue=field.issue or 'INSPECTION_DESTINATION_UNVERIFIED: shared destination')
+        if field.cell and (owners[field.cell] > 1 or field.cell in core) else field
+        for field in target.inspection_cells)) for target in fields)
 
 
 def _discover(package, digest):
@@ -936,6 +1026,7 @@ def _write_cells(sheet, writes):
         if cell is None:
             cell = _ordered_insert(row, 'c', 'r', lambda address: _coordinate(address)[1], col)
             cell.setAttribute('r', _address(point))
+            sheet.cells[point] = cell
         _with_text(cell, value)
 
 
@@ -974,8 +1065,196 @@ def _mapped_assignment(plan, target, row):
     return matches == [expected] and type(matches[0].get('source_index')) is int
 
 
+def _group_writes(plan, form):
+    """Authorize shared annotation ownership only with complete group proof."""
+    def reject():
+        raise ValueError('The draft plan contains invalid group PASS proof or a write outside a verified blank Result or Tooling cell')
+
+    try:
+        groups = json.loads(plan.metadata.get('group_pass_assignments', '[]'))
+    except (ValueError, TypeError):
+        reject()
+    if not isinstance(groups, list):
+        reject()
+    if groups:
+        from .verdicts import group_target_keys
+    allowed, highlightable, grouped = set(), set(), set()
+    parents, sources = set(), set()
+    prefix = "'" + form.sheet_name.replace("'", "''") + "'!"
+    trace_fields = ('Report', 'Report SHA256', 'Source annotation', 'Balloon label',
+                    'PDF page', 'Visual lines', 'Source column', 'Source value', 'Source kind')
+    for group in groups:
+        if (not isinstance(group, dict)
+                or set(group) != {'parent', 'source_index', 'targets', 'policy'}
+                or not isinstance(group['parent'], str) or not re.fullmatch(r'[0-9]+', group['parent'])
+                or type(group['source_index']) is not int or group['source_index'] < 1
+                or group['policy'] != 'reported-group-pass'
+                or not isinstance(group['targets'], list) or not group['targets']
+                or any(not isinstance(key, str) for key in group['targets'])):
+            reject()
+        parent, index, keys = group['parent'], group['source_index'], tuple(group['targets'])
+        if (keys != group_target_keys(form, parent) or parent in parents or index in sources
+                or grouped.intersection(keys)):
+            reject()
+        parents.add(parent)
+        sources.add(index)
+        grouped.update(keys)
+        label = '#BUB_' + parent
+        raw = [row for row in plan.review_rows if row.get('Status') == 'ANNOTATION'
+               and row.get('Balloon label') == label]
+        label_rows = [row for row in raw if row.get('Source value') == label]
+        payload_rows = [row for row in raw if row.get('Source value') == 'PASS']
+        if len(raw) != 2 or len(label_rows) != 1 or len(payload_rows) != 1:
+            reject()
+        payload, label_row = payload_rows[0], label_rows[0]
+        for row in (payload, label_row):
+            if (row.get('Source kind') != 'Balloon text' or row.get('Source column') != 'Balloon text'
+                    or type(row.get('Source annotation')) is not int or row['Source annotation'] < 1
+                    or type(row.get('PDF page')) is not int or row['PDF page'] < 1
+                    or not isinstance(row.get('Visual lines'), str) or not row['Visual lines'].strip()
+                    or row.get('Report') != plan.metadata.get('report') or not row.get('Report')
+                    or row.get('Report SHA256') != plan.metadata.get('report_sha256')
+                    or not re.fullmatch(r'[a-fA-F0-9]{64}', str(row.get('Report SHA256', '')))
+                    or row.get('CMM line')):
+                reject()
+        def visual_bounds(row):
+            match = re.fullmatch(r'([1-9][0-9]*)[–-]([1-9][0-9]*)', row['Visual lines'])
+            return tuple(map(int, match.groups())) if match and int(match[1]) <= int(match[2]) else None
+        label_lines, payload_lines = visual_bounds(label_row), visual_bounds(payload)
+        if (not label_lines or not payload_lines or label_row['PDF page'] != payload['PDF page']
+                or label_lines[1] >= payload_lines[0]
+                or payload['Source annotation'] != index or label_row['Source annotation'] == index
+                or any(row.get('Status') == 'ANNOTATION' and row.get('Source annotation') in
+                       {index, label_row['Source annotation']} and row not in raw for row in plan.review_rows)
+                or any(row.get('Source kind') == 'Machine record' and row.get('CMM Dim No.') == parent
+                       for row in plan.review_rows)):
+            reject()
+        new_targets = [target for target in form.targets if target.char_no in keys and not target.results_present]
+        for target in new_targets:
+            traces = [row for row in plan.review_rows if row.get('Destination') == prefix + target.results_cell]
+            if len(traces) != 1:
+                reject()
+            row = traces[0]
+            if (target.issue or plan.writes.get(target.results_cell) != 'PASS'
+                    or row.get('Status') != 'TRANSFERRED_REVIEW_REQUIRED'
+                    or row.get('Char No.') != target.char_no
+                    or row.get('Group verdict') != 'PASS'
+                    or not isinstance(row.get('Group targets'), str)
+                    or tuple(part.strip() for part in row['Group targets'].split(',')) != keys
+                    or row.get('Value written') != 'PASS'
+                    or type(row.get('Source annotation')) is not int
+                    or type(row.get('PDF page')) is not int
+                    or row.get('Tooling destination') != prefix + target.tooling_cell
+                    or row.get('CMM line')
+                    or any(row.get(field) != payload.get(field) for field in trace_fields)
+                    or any(row.get(field) for field in ('Instance mapping', 'Mapping parent', 'Mapping reference'))):
+                reject()
+            allowed.add(target.results_cell)
+            highlightable.add(target.results_cell)
+            for field in inspection_fields(target):
+                if field.issue or not field.cell:
+                    continue
+                if not field.present:
+                    if plan.writes.get(field.cell) != 'N/A':
+                        reject()
+                    allowed.add(field.cell)
+                    highlightable.add(field.cell)
+                elif field.present and field.value == 'N/A':
+                    highlightable.add(field.cell)
+        # Every transferred claim for this source must be one of the new destinations.
+        expected = {prefix + target.results_cell for target in new_targets}
+        claims = [row for row in plan.review_rows if row.get('Source kind') == 'Balloon text'
+                  and row.get('Source annotation') == index
+                  and str(row.get('Status', '')).startswith('TRANSFERRED')]
+        if len(claims) != len(expected) or {row.get('Destination') for row in claims} != expected:
+            reject()
+    if (any(not isinstance(cell, str) for cell in plan.highlights)
+            or len(plan.highlights) != len(set(plan.highlights))
+            or set(plan.highlights) != highlightable
+            or any(row.get('Group verdict') or row.get('Group targets') for row in plan.review_rows
+                   if row.get('Status') == 'TRANSFERRED_REVIEW_REQUIRED'
+                   and row.get('Char No.') not in grouped)):
+        reject()
+    return allowed, grouped, sources
+
+
+def _highlight_cells(package, sheet, highlights):
+    """Append fill-only styles, retaining all original style definitions."""
+    if not highlights:
+        return
+    root = package.styles_root
+    if root is None:
+        raise ValueError('Cannot safely highlight a workbook without verified styles')
+    fills, cell_xfs = _first(root, 'fills'), _first(root, 'cellXfs')
+    if fills is None or cell_xfs is None:
+        raise ValueError('Cannot safely highlight unsupported workbook styles')
+    styles = _elements(cell_xfs, 'xf')
+    old_fills = _elements(fills, 'fill')
+    if not styles or not old_fills:
+        raise ValueError('Cannot safely highlight unsupported workbook styles')
+    fill_id = len(old_fills)
+    fill = _add(fills, 'fill')
+    pattern = _add(fill, 'patternFill')
+    pattern.setAttribute('patternType', 'solid')
+    _add(pattern, 'fgColor').setAttribute('rgb', _HIGHLIGHT)
+    _add(pattern, 'bgColor').setAttribute('indexed', '64')
+    fills.setAttribute('count', str(fill_id + 1))
+    cloned = {}
+    for address in highlights:
+        area = sheet.bounds(_coordinate(address))
+        if area.corner != _coordinate(address) or area.corner[0] != area.end[0]:
+            raise ValueError('Cannot safely highlight an unverified merged destination')
+        for col in range(area.corner[1], area.end[1] + 1):
+            point = (area.corner[0], col)
+            if any(areas is None or any(bounds.covers(point) for bounds in areas)
+                   for areas, _ in sheet.conditional_formats):
+                raise ValueError('Cannot safely highlight a conditionally formatted destination')
+            style = _effective_style(sheet, point)
+            if not 0 <= style < len(styles):
+                raise ValueError('Cannot safely highlight an unsupported inherited style')
+            if style not in cloned:
+                xf = styles[style].cloneNode(deep=True)
+                try:
+                    if not 0 <= int(xf.getAttribute('fillId') or 0) < len(old_fills):
+                        raise ValueError('Unsupported fill')
+                except ValueError as exc:
+                    raise ValueError('Cannot safely highlight an unsupported fill style') from exc
+                xf.setAttribute('fillId', str(fill_id))
+                xf.setAttribute('applyFill', '1')
+                cloned[style] = len(_elements(cell_xfs, 'xf'))
+                cell_xfs.appendChild(xf)
+            row = sheet.rows.get(point[0])
+            if row is None:
+                row = _ordered_insert(sheet.data, 'row', 'r', int, point[0])
+                row.setAttribute('r', str(point[0]))
+                sheet.rows[point[0]] = row
+            cell = sheet.cells.get(point)
+            if cell is None:
+                cell = _ordered_insert(row, 'c', 'r', lambda address: _coordinate(address)[1], col)
+                cell.setAttribute('r', _address(point))
+                sheet.cells[point] = cell
+            cell.setAttribute('s', str(cloned[style]))
+    cell_xfs.setAttribute('count', str(len(_elements(cell_xfs, 'xf'))))
+
+
+def _validate_highlights(package, sheet, highlights):
+    styles = _elements(_first(package.styles_root, 'cellXfs'), 'xf')
+    fills = _elements(_first(package.styles_root, 'fills'), 'fill')
+    for address in highlights:
+        area = sheet.bounds(_coordinate(address))
+        for col in range(area.corner[1], area.end[1] + 1):
+            style = _effective_style(sheet, (area.corner[0], col))
+            try:
+                fill = fills[int(styles[style].getAttribute('fillId'))]
+                pattern = _first(fill, 'patternFill')
+                if pattern.getAttribute('patternType') != 'solid' or _first(pattern, 'fgColor').getAttribute('rgb') != _HIGHLIGHT:
+                    raise ValueError('Incorrect fill')
+            except (IndexError, ValueError, AttributeError) as exc:
+                raise ValueError(f'Draft validation failed for highlighted destination {address}') from exc
+
+
 def _validate_writes(plan, form):
-    if not plan.writes:
+    if not plan.writes and not plan.highlights:
         return
     if (form.issues or plan.metadata.get('status') == 'BLOCKED' or not form.sheet_path
             or (plan.sheet_path, plan.sheet_name) != (form.sheet_path, form.sheet_name)):
@@ -1002,9 +1281,12 @@ def _validate_writes(plan, form):
             raise ValueError('The draft plan contains conflicting instance mapping evidence')
         mapped_targets.add(item['target'])
         mapped_sources.add(source)
-    allowed = set()
+    allowed, grouped, group_sources = _group_writes(plan, form)
+    if mapped_targets.intersection(grouped) or any(('balloon-text', index) in mapped_sources for index in group_sources):
+        raise ValueError('The draft plan contains conflicting group PASS and instance mapping evidence')
+    group_allowed = set(allowed)
     for target in form.targets:
-        if target.issue or target.results_present or target.results_cell not in plan.writes:
+        if target.char_no in grouped or target.issue or target.results_present or target.results_cell not in plan.writes:
             continue
         prefix = "'" + form.sheet_name.replace("'", "''") + "'!"
         destination_rows = [row for row in plan.review_rows if row.get('Destination') == prefix + target.results_cell]
@@ -1055,7 +1337,9 @@ def _validate_writes(plan, form):
         allowed.add(target.results_cell)
         if not target.tooling_present and plan.writes.get(target.tooling_cell) == 'CMM':
             allowed.add(target.tooling_cell)
-    if not plan.writes.keys() <= allowed or any(not isinstance(value, str) or not value.strip() for value in plan.writes.values()):
+    if (not plan.writes.keys() <= allowed
+            or any(not isinstance(value, str) or not value.strip() for value in plan.writes.values())
+            or any(value in {'PASS', 'N/A'} and cell not in group_allowed for cell, value in plan.writes.items())):
         raise ValueError('The draft plan contains a write outside a verified blank Result or Tooling cell')
 
 
@@ -1069,7 +1353,7 @@ def _review_xml(plan, source_name):
     worksheet.setAttributeNS(_XMLNS, 'xmlns', _MAIN)
     cols = _add(worksheet, 'cols')
     for index, width in enumerate((24, 12, 32, 18, 60, 30, 12, 12, 14, 14, 18, 14, 52, 18, 28, 20, 12, 14, 24,
-                                   18, 18, 18, 12, 12, 18, 18, 48, 36, 20, 16, 16, 32, 18, 16, 40), 1):
+                                   18, 18, 18, 12, 12, 18, 18, 48, 36, 20, 16, 16, 32, 18, 16, 40, 18, 36), 1):
         col = _add(cols, 'col')
         col.setAttribute('min', str(index))
         col.setAttribute('max', str(index))
@@ -1167,6 +1451,8 @@ def _reopen(path, review_name, plan):
                 point = _coordinate(address)
                 if form.value(point) != value or form.cells[point].getAttribute('t') != 'inlineStr':
                     raise ValueError(f'Draft validation failed for destination {address}')
+            if plan.highlights:
+                _validate_highlights(package, form, plan.highlights)
 
 
 def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
@@ -1194,10 +1480,13 @@ def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
                 _RELATIONSHIPS: _serialize(package.rels),
                 _CONTENT_TYPES: _serialize(package.content_types),
             }
-            if plan.writes:
+            if plan.writes or plan.highlights:
                 sheet = package.sheets[form.sheet_name.casefold()]
                 _write_cells(sheet, plan.writes)
+                _highlight_cells(package, sheet, plan.highlights)
                 changes[sheet.path] = _serialize(sheet.root)
+                if plan.highlights:
+                    changes[package.styles_path] = _serialize(package.styles_root)
             review = _review_xml(plan, input_path.name)
             output_path.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(prefix='.cmm-draft-', suffix='.xlsx', dir=output_path.parent, delete=False) as handle:

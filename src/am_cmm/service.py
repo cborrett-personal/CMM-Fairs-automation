@@ -9,10 +9,11 @@ import json
 import re
 
 from .instances import resolve_instance_mappings
+from .verdicts import resolve_group_passes
 
 from .annotations import inventory_annotations, supports_printed_value
 
-RULE = "typ-chamfer-mm-v9"
+RULE = "reported-group-pass-mm-v10"
 _ANNOTATION_COLLISION = (
     "ANNOTATION_SOURCE_COLLISION: ANNOTATED_CHARACTERISTIC_REVIEW: "
     "both a machine reading and balloon text refer to this characteristic"
@@ -347,7 +348,7 @@ def _scalar_candidate(target, rec, kind, decision):
 
 def plan_transfer(form, report, *, quality_decision=None):
     """Collect every decision before allowing the writer to touch a copied cell."""
-    from .workbook import DraftPlan
+    from .workbook import DraftPlan, inspection_fields
 
     from .quality import document_checks
     issues, warnings, common = document_checks(form, report, quality_decision)
@@ -391,12 +392,14 @@ def plan_transfer(form, report, *, quality_decision=None):
                        for r in report.records if r.element_no)
     annotations = getattr(report, "annotations", ())
     annotation_inventory = inventory_annotations(annotations)
+    group_passes = resolve_group_passes(form, report, blocked_parents=mappings.errors)
     target_key_counts = Counter(target.char_no for target in form.targets)
-    rows, writes = [], {}
+    rows, writes, highlights = [], {}, set()
     copied_records, retained_records = set(), set()
     copied_annotations, retained_annotations, associated_annotations, grouped_annotations = set(), set(), set(), set()
     note_rows = existing_notes = 0
-    document_evidence = ("; document identity and units checked under TEST_ONLY_ASSUMPTIONS" if policy_test_only
+    document_evidence = ("; document authorization BLOCKED: identity/units or parsing checks failed" if issues
+                         else "; document identity and units checked under TEST_ONLY_ASSUMPTIONS" if policy_test_only
                          else "; document identity and units verified")
     transferred = unresolved = existing = oot = verified_held = tolerance_review = validation_review = 0
     for target_index, target in enumerate(form.targets):
@@ -404,6 +407,48 @@ def plan_transfer(form, report, *, quality_decision=None):
         suffix = re.fullmatch(r"([0-9]+)[A-Za-z]", target.char_no)
         base = suffix[1] if suffix else target.char_no
         mapping_error = mappings.errors.get(base)
+        group = group_passes.groups.get(target.char_no)
+        if group is not None:
+            payload_index = group.annotation_index
+            annotation = annotation_inventory.payloads[payload_index]
+            associated_annotations.add(payload_index)
+            evidence = ("REPORTED_GROUP_PASS: one printed PASS covers the complete balloon group; "
+                        "shared source verdict, not independent per-feature readings; "
+                        "ENGINEER_REVIEW_REQUIRED; no automatic sign-off; "
+                        "N/A placeholders do not establish tooling, nonconformance or comment validation"
+                        + document_evidence)
+            if target.results_present:
+                existing += 1
+                retained_annotations.add(payload_index)
+                status, reason, value = "KEPT_EXISTING", _EXISTING, ""
+            elif issues:
+                unresolved += 1
+                status, reason, value = "BLOCKED", "; ".join(issues), ""
+            else:
+                status, reason, value = "TRANSFERRED_REVIEW_REQUIRED", "REPORTED_GROUP_PASS; ENGINEER_REVIEW_REQUIRED", "PASS"
+                writes[target.results_cell] = value
+                highlights.add(target.results_cell)
+                copied_annotations.add(payload_index)
+                transferred += 1
+                validation_review += 1
+                for field in inspection_fields(target):
+                    if field.issue or not field.cell:
+                        evidence += f"; INSPECTION_DESTINATION_NOT_VERIFIED: {field.role}: {field.issue or 'no verified cell'}"
+                    elif not field.present:
+                        writes[field.cell] = "N/A"
+                        highlights.add(field.cell)
+                        evidence += f"; engineer-review N/A placeholder: {field.role} {field.cell}"
+                    elif field.value == "N/A":
+                        highlights.add(field.cell)
+                        evidence += f"; existing N/A retained for engineer review: {field.role} {field.cell}"
+                    else:
+                        evidence += f"; existing {field.role} retained at {field.cell}"
+            row = _annotation_review(form, report, annotation, payload_index, target=target,
+                status=status, reason=reason, evidence=evidence, value=value,
+                candidate_targets=", ".join(group.targets))
+            row.update({"Group verdict": "PASS", "Group targets": ", ".join(group.targets)})
+            rows.append(row)
+            continue
         mapped_text = mappings.annotations.get(target.char_no)
         text_matches = ((mapped_text,) if mapped_text is not None
                         else annotation_inventory.by_characteristic.get(base, ()))
@@ -413,6 +458,8 @@ def plan_transfer(form, report, *, quality_decision=None):
             token = annotation_inventory.payloads[payload_index].text if payload_index is not None else ""
             balloon = f"#BUB_{base}"
             reasons = []
+            if base in group_passes.errors:
+                reasons.append(f"GROUP_PASS_REVIEW: {group_passes.errors[base]}")
             if mapping_error:
                 reasons.append(f"INSTANCE_MAPPING_ERROR: {mapping_error}")
             if by_dim.get(base):
@@ -619,6 +666,10 @@ def plan_transfer(form, report, *, quality_decision=None):
         rows.append(row)
     mapping_assignments = []
     for target, evidence in mappings.evidence.items():
+        # The reported verdict owns its whole group. Do not also serialize a
+        # compatible individual mapping as a second owner of that same source.
+        if target in group_passes.groups:
+            continue
         source_index = (mappings.machine[target] + 1 if evidence.source_kind == "machine"
                         else mappings.annotations[target])
         assignment = {"target": target, "source_index": source_index,
@@ -635,6 +686,9 @@ def plan_transfer(form, report, *, quality_decision=None):
                 )
     unmatched_count = len(unmatched)
     instance_mapping_count = len(group_sources) + len(grouped_annotations - copied_annotations - retained_annotations)
+    # One reported group verdict may be copied to new targets while other
+    # targets already contain values. Count its source identity only once.
+    retained_annotations -= copied_annotations
     source_total = len(report.records) + len(annotation_inventory.payloads)
     source_copied = len(copied_records) + len(copied_annotations)
     source_retained = len(retained_records) + len(retained_annotations)
@@ -695,10 +749,16 @@ def plan_transfer(form, report, *, quality_decision=None):
         "instance_mapping_review": str(instance_mapping_count),
         "instance_mapping_errors": str(len(mappings.errors)),
         "instance_mapping_assignments": json.dumps(mapping_assignments, sort_keys=True),
+        "group_pass_assignments": json.dumps([
+            {"parent": group.parent, "source_index": group.annotation_index,
+             "targets": list(group.targets), "policy": "reported-group-pass"}
+            for group in {value.parent: value for value in group_passes.groups.values()}.values()
+        ], sort_keys=True),
         **{f"coverage_{key}": str(value) for key, value in coverage.items()},
     }
     notes = [f"{len(annotations)} raw report annotations are traceable in CMM Review."] if annotations else []
-    return DraftPlan(form.sheet_path, form.sheet_name, writes, tuple(rows), metadata, tuple(unmatched + issues + warnings + notes))
+    return DraftPlan(form.sheet_path, form.sheet_name, writes, tuple(rows), metadata,
+                     tuple(unmatched + issues + warnings + notes), highlights=tuple(sorted(highlights)))
 
 
 def transfer(form3_path, pdf_path, output_path, *, quality_decision=None):

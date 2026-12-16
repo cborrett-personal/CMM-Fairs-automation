@@ -221,7 +221,7 @@ def test_saved_template_holds_verified_candidates_until_both_quality_decisions(t
     authorized = transfer(source, pdf, tmp_path / "authorized.xlsx", quality_decision=approval)
 
     assert not authorized.blocked, authorized.messages
-    assert authorized.transferred == 3
+    assert authorized.transferred == 7
     assert authorized.verified_held_count == 0
     assert authorized.out_of_tolerance == 1
     with closing(load_workbook(authorized.output_path)) as draft:
@@ -229,6 +229,14 @@ def test_saved_template_holds_verified_candidates_until_both_quality_decisions(t
         ledger = review_rows(draft)
         written = [row for row in ledger if row["Status"] == "TRANSFERRED"]
         assert len(written) == 3
+        verdicts=[row for row in ledger if row.get("Group verdict")=="PASS"
+                  and row["Status"]=="TRANSFERRED_REVIEW_REQUIRED"]
+        assert {row["Char No."] for row in verdicts}=={"13A","13B","13C","13D"}
+        for row in verdicts:
+            address=row["Destination"].rsplit("!",1)[1]
+            tool=row["Tooling destination"].rsplit("!",1)[1]
+            assert form[address].value=="PASS" and form[tool].value=="N/A"
+            assert form[address].fill.fgColor.rgb=="FFFFF2CC"
         for char, result, tooling, actual in expected:
             assert form[result].value == actual
             assert form[result].data_type == "s"
