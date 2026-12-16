@@ -91,7 +91,7 @@ python tools/generate_template_demo.py --output-dir output/template-changed --ac
 python -m am_cmm transfer --form3 output/template-demo/seeded-job.xlsx --report output/template-changed/report.pdf --output output/template-changed/draft.xlsx
 ```
 
-Reopen the saved drafts: Results G17 changes from text `10.0042` to `10.0064`; G30 is `8.0020`, G43 is `12.0101` (flagged out of tolerance), and their Tooling cells J17/J30/J43 contain `CMM`. The two candidates for the ambiguous diameter leave G44/J44 blank. All three eligible diameters are processed by the same rule. Other uncovered/non-diameter rows remain unfilled with reasons. The tests verify input hashes and unchanged workbook parts, not just review-sheet entries.
+Reopen the saved drafts: Results G17 changes from text `10.0042` to `10.0064`; G30 is `8.0020`, G43 is `12.0101` (flagged out of tolerance), and their Tooling cells J17/J30/J43 contain `CMM`. The two candidates for the ambiguous diameter leave G44/J44 blank. All three eligible diameters are processed by the same rule. The later group-PASS policy also copies the fixture’s one printed PASS to Char 13A–D (G46:G49), with N/A inspection placeholders and yellow review highlighting: seven new Results in total. Other uncovered rows remain unfilled with reasons. The tests verify input hashes and unchanged workbook parts, not just review-sheet entries.
 
 ### Quality decisions and blocked replay
 
@@ -161,7 +161,7 @@ Desktop selectors, Excel opening/recalculation/printing and operator review stil
 
 A single exact numeric balloon label with one supported payload can now copy its printed result into the unique Form 3 row. Supported text is a fixed decimal for explicit Distance/Diameter/Radius/Radii, a decimal with `°` for Angle, or a decimal with `Ra` for Surface/Surface Finish/Surface Roughness. The entire token is saved as text. It has status `TRANSFERRED_REVIEW_REQUIRED`, with independent requirement, unit and conformity assessment pending. This is a reported-value copy; the annotation supplies no machine nominal or tolerance.
 
-Blank Tooling stays blank and is flagged `TOOLING_NOT_VERIFIED`; existing methods/formulas stay unchanged. Machine-record transfers retain their existing tooling rules. Repeated labels/payloads, parent-to-letter assignments, competing machine/text evidence, negative signs, PASS and compound results remain in review. Annotation-backed exceptions show the available text source and candidate rows instead of implying that the PDF has no reading.
+Blank Tooling stays blank and is flagged `TOOLING_NOT_VERIFIED`; existing methods/formulas stay unchanged. Machine-record transfers retain their existing tooling rules. Repeated labels/payloads, unverified individual parent-to-letter assignments, competing machine/text evidence and negative signs remain in review. The later explicit group-PASS policy and complete chamfer rule are described below. Annotation-backed exceptions show the available text source and candidate rows instead of implying that the PDF has no reading.
 
 From the repository root, generate synthetic inputs and run the same importer:
 
@@ -184,7 +184,7 @@ Or select either synthetic XLSX and the PDF in the desktop window and click Tran
 
 Repeated instances and machine/text collisions stay blank. Numeric zero and the blank-display formula in rows 27/28 remain intact. CMM Review includes source kind, original annotation index, balloon label, page/visual lines, printed text and the discovered destination; it invents no CMM program line or Actual column.
 
-The demo reports **7 copied source items out of 20**, with **18 measurement targets: 7 newly written, 5 existing populated and 6 blank**; one note row is identified separately. Coverage remains **INCOMPLETE**. Retained existing values are unverified, not new transfers. Coverage counts source identities once even when multiple evidence rows refer to them. Quality/validation obligations remain separate from coverage status.
+The demo reports **8 copied source items out of 20**, with **18 measurement targets: 8 newly written, 5 existing populated and 5 blank**; one note row is identified separately. Coverage remains **INCOMPLETE**. Retained existing values are unverified, not new transfers. Coverage counts source identities once even when multiple evidence rows refer to them. Quality/validation obligations remain separate from coverage status.
 
 Generate a second directory with `--actual 6.4210` and rerun against the original synthetic workbook; the saved G22/F22 follows the changed PDF token. Run `python -m pytest -q tests/test_balloon_text_transfer.py tests/test_annotation_policy.py tests/test_source_coverage.py` for saved-cell, ambiguity, blocker and count checks, then `python -m pytest -q` for the whole suite.
 
@@ -252,3 +252,31 @@ python -m am_cmm transfer --form3 output/qualifier-demo/qualifier-v512.xlsx --re
 The saved drafts have 11 new Results: these ten plus the existing verified synthetic diameter at row 17. The unresolved repeated Dim 13 at row 18 stays blank; existing entries at rows 19–21, including numeric zero and a formula, stay intact. The two Radius rows retain `TOLERANCE_NOT_VERIFIED`. Coverage remains INCOMPLETE (11 of 13 source items copied, with existing populated targets unverified).
 
 Generate a different directory with `--actual 6.7191 --chamfer '1.49 x 59.8°'` and rerun to see saved G22/F22 and G30/F30 follow the changed source. Use `python -m pytest -q tests/test_typ_chamfer_transfer.py tests/test_scalar_typ_policy.py tests/test_annotation_policy.py` for focused checks and `python -m pytest -q` for the full suite. Desktop/Excel rendering and printing still need manual verification. This project uses no Linear tickets.
+
+
+### Reported PASS for a complete balloon group
+
+A unique printed `#BUB_n` followed by one literal `PASS`, with no competing machine record, can fill the complete verified FAIR group. This reports the source verdict; it does not infer a new acceptance decision. Numeric and chamfer readings still require individual ownership. Existing accountability fields 5–8 are inputs and never change.
+
+For each new PASS, blank inspection fields 10 Tooling, 11 Nonconformance Number and 12 Additional/Comments receive `N/A` where their headings and cells are uniquely validated. Existing methods, notes, zero and formulas remain unchanged. The new PASS and associated literal/new N/A cells are light yellow for engineer review. CMM Review retains the shared source, complete group, page/visual lines, destinations and `ENGINEER_REVIEW_REQUIRED`. N/A is a placeholder, not a verified method or sign-off.
+
+Try both synthetic layouts through the normal importer:
+
+```sh
+python -m tools.generate_group_pass_demo --output-dir /tmp/cmm-group-pass-demo
+python -m am_cmm transfer --form3 /tmp/cmm-group-pass-demo/group-pass-candidate.xlsx --report /tmp/cmm-group-pass-demo/report.pdf --output /tmp/cmm-group-pass-demo/candidate-draft.xlsx
+python -m am_cmm transfer --form3 /tmp/cmm-group-pass-demo/group-pass-v512.xlsx --report /tmp/cmm-group-pass-demo/report.pdf --output /tmp/cmm-group-pass-demo/v512-draft.xlsx
+```
+
+| Saved inspection fields | Candidate | v5.12-like |
+| --- | --- | --- |
+| Existing diameter journey | G17 `10.0042`, J17 `CMM` | F17 `10.0042`, I17 `CMM` |
+| Group 401A–C and 402A–B | G22:G26 `PASS` | F22:F26 `PASS` |
+| Blank Tooling placeholders | J22/J23/J25/J26 `N/A` | I22/I23/I25/I26 `N/A` |
+| Existing method preserved | J24 `Thread gauge` | I24 `Thread gauge` |
+| Blank nonconformance/comments | M22/M25 and N22/N25 `N/A` | L22/L25 and M22/M25 `N/A` |
+| Unresolved shared chamfer and UNABLE groups | G27:G30 blank | F27:F30 blank |
+
+Reopen the drafts to inspect the yellow merged ranges and the retained note, zero and formula. The summary distinguishes **6 new target Results** from **3 copied source items out of 8** (one machine Actual and two shared verdicts). Five targets remain blank, three existing Results remain preserved/unverified and one source has no target. Coverage remains INCOMPLETE. CMM Review gives the held sources and review obligations.
+
+Focused verification: `python -m pytest -q tests/test_group_pass_policy.py tests/test_group_pass_writer.py tests/test_group_pass_transfer.py`. Full verification: `python -m pytest -q`. Excel display, printing and the engineer's interpretation of PASS scope/N/A still need manual verification. This project uses no Linear tickets.

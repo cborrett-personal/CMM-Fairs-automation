@@ -45,12 +45,15 @@ def test_mixed_report_copies_printed_balloon_values_without_inventing_method(tmp
             assert trace["Tooling destination"] == f"'{sheet}'!{tool}{row}"
             assert "REQUIREMENT_VALIDATION_PENDING" in trace["Validation"]
             assert not any(verdict in trace["Validation"] for verdict in ("WITHIN_LIMITS", "OUT_OF_TOLERANCE"))
-        for row in (18, 25, 26, 30, 31, 32, 33):
+        for row in (18, 25, 26, 30, 31, 32):
             assert form[f"{result}{row}"].value is None and form[f"{tool}{row}"].value is None
         assert form[f"{result}27"].value == 0
         assert form[f"{result}28"].value == FORMULA
-        assert any("ANNOTATION" in str(r.get("Reason", "")) for r in rows if r.get("Destination") == f"'{sheet}'!{result}33")
-    assert outcome.transferred == 7
+        assert form[f"{result}33"].value == "PASS"
+        assert form[f"{tool}33"].value == "N/A"
+        assert form[f"{result}33"].fill.fgColor.rgb == "FFFFF2CC"
+        assert any("REPORTED_GROUP_PASS" in str(r.get("Reason", "")) for r in rows if r.get("Destination") == f"'{sheet}'!{result}33")
+    assert outcome.transferred == 8
     assert before == [sha256(p.read_bytes()).hexdigest() for p in (source, pdf)]
 
 
@@ -65,7 +68,7 @@ def test_changed_printed_payload_changes_saved_result_through_same_importer(tmp_
     assert outputs == ["6.4148", "6.4210"]
 
 
-@pytest.mark.parametrize("overrides,extra", [({"91": ("6.4148", "6.4148")}, ()), ({}, (("91", ("6.4148",)),)), ({"91": ("-0.0000",)}, ()), ({"91": ("PASS",)}, ())])
+@pytest.mark.parametrize("overrides,extra", [({"91": ("6.4148", "6.4148")}, ()), ({}, (("91", ("6.4148",)),)), ({"91": ("-0.0000",)}, ())])
 def test_repeated_or_unsupported_text_is_not_selected_by_order(tmp_path, overrides, extra):
     source = make_balloon_workbook(tmp_path / "job.xlsx")
     pdf = make_balloon_report(tmp_path / "report.pdf", payload_overrides=overrides, extra_groups=extra)
