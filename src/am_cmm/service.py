@@ -12,7 +12,7 @@ from .instances import resolve_instance_mappings
 
 from .annotations import inventory_annotations, supports_printed_value
 
-RULE = "instance-mapping-mm-v8"
+RULE = "typ-chamfer-mm-v9"
 _ANNOTATION_COLLISION = (
     "ANNOTATION_SOURCE_COLLISION: ANNOTATED_CHARACTERISTIC_REVIEW: "
     "both a machine reading and balloon text refer to this characteristic"
@@ -48,7 +48,7 @@ class TransferOutcome:
 def diameter_requirement(text):
     """Recognize the complete supported scalar grammar, not embedded numbers."""
     text = text.strip().replace("−", "-")
-    prefix = rf"[Ø⌀]?\s*(?P<nom>{_NUMBER})\s*"
+    prefix = rf"[Ø⌀ø]?\s*(?P<nom>{_NUMBER})\s*"
     bilateral = re.fullmatch(prefix + rf"±\s*(?P<tol>{_NUMBER})", text)
     unilateral = re.fullmatch(
         prefix + rf"\+\s*(?P<upper>{_NUMBER})\s*/\s*-\s*(?P<lower>{_NUMBER})", text
@@ -83,7 +83,7 @@ def plain_nominal(text, kind):
     """Only an entire nominal: malformed/annotated tolerances never fall back."""
     if kind not in {"diameter", "distance", "radius"}:
         return None
-    symbol = {"diameter": r"[Ø⌀]?\s*", "radius": r"R\s*"}.get(kind, "")
+    symbol = {"diameter": r"[Ø⌀ø]?\s*", "radius": r"R\s*"}.get(kind, "")
     match = re.fullmatch(symbol + rf"(?P<nom>{_DISTANCE_NUMBER})", text.strip())
     if match:
         value = Decimal(match["nom"])
@@ -253,7 +253,9 @@ def _scalar_candidate(target, rec, kind, decision):
     requirement = target.requirement
     qualifier = (re.fullmatch(r"(.*?)\s+ALONG\s+THE\s+GROOVE", requirement.strip(), re.DOTALL)
                  if kind == "distance" else None)
-    scalar_requirement = qualifier[1] if qualifier else requirement
+    typ = (re.fullmatch(r"(.+?)\s+TYP", requirement.strip(), re.DOTALL)
+           if kind in {"diameter", "radius"} else None)
+    scalar_requirement = qualifier[1] if qualifier else (typ[1] if typ else requirement)
     bounds = parser(scalar_requirement)
     nominal_without_tolerance = plain_nominal(scalar_requirement, kind) if bounds is None and not qualifier else None
     reference = False
@@ -319,6 +321,8 @@ def _scalar_candidate(target, rec, kind, decision):
         status = "FEATURE_SCOPE_VALIDATION_PENDING" if scope_pending else ("OUT_OF_TOLERANCE" if out else "WITHIN_LIMITS")
         evidence = (f"LOCAL_{kind.upper()}_VERIFIED: Dim/Char, {kind.title()}, scalar Actual; "
                     f"nominal {rec.nominal}; lower {rec.lower}; upper {rec.upper}; {status}")
+        if kind in {"diameter", "radius"}:
+            evidence += f"; FAIR requirement {requirement!r}"
     if magnitude:
         evidence += (f"; TEST_ONLY: DISTANCE_MAGNITUDE_CONVERSION: original signed Actual {rec.actual}, "
                      f"Nominal {rec.nominal}, Deviation {rec.deviation}; signed Actual - Nominal verified; "
@@ -333,6 +337,8 @@ def _scalar_candidate(target, rec, kind, decision):
         )
     if reference:
         evidence += "; TEST_ONLY: REFERENCE_NOMINAL; reference dimension retained; Quality convention confirmation pending"
+    if typ:
+        evidence += "; terminal TYP qualifier retained; no instance or feature scope inferred"
     return _Candidate(value=rec.actual[1:] if magnitude else rec.actual, source_value=rec.actual,
                       evidence=evidence, out=out, tolerance_pending=nominal_only,
                       validation_pending=nominal_only or magnitude or scope_pending or reference,

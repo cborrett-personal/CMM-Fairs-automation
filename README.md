@@ -227,3 +227,28 @@ All six source items copy; text results retain pending requirement/unit/conformi
 The generated JSON shows the full schema. `instance_mappings` is a list of rules with `parent`, `source_kind`, `policy`, `suffix_semantics`, `targets`, `reference` and, for explicit rules, `bindings`. Machine bindings use `target`, `element_no`, `element_name`, `characteristic`; text bindings use `target`, `pdf_page`, `visual_line`. Entire source and target groups must be covered exactly once. Count mismatches, missing selectors, competing source kinds, duplicate destinations and contradictions with printed complete instance names hold the affected group; unrelated groups can still transfer. No broadcast is supported. Input-specific text positions require fresh confirmation for a changed report.
 
 Run without `--quality-decision` to confirm only the two unrelated unsuffixed machine results transfer. Run `python -m pytest -q tests/test_instance_rules.py tests/test_instance_mapping_transfer.py` for saved-cell, changed-source, mapping corruption and blocker checks, then `python -m pytest -q` for the full suite. Excel display, printing, recalculation and desktop picker checks remain manual. A&M must still confirm whether its suffixes mean fixed physical locations or result slots before this capability is applied to that job.
+
+## Readable qualifiers and chamfer text: AC50–AC55
+
+Diameter requirements accept `ø` alongside `Ø` and `⌀`. Diameter and Radius/Radii machine requirements can end in one standalone uppercase `TYP`. The complete nominal/tolerance must still match; the qualifier and original requirement remain in CMM Review. `TYP` supplies no tolerance or instance identity, and unsupported notes still require review. Distance grammar is unchanged.
+
+Explicitly matched Chamfer text can copy a complete positive length and angle token such as `1.47 X 60°`. `X`, `x` and `×` separators are recognised; both components must be positive fixed decimals and the angle must be below 180°. Results retain the entire printed token. Requirement/conformity validation remains pending, existing Tooling is preserved and blank Tooling stays blank. This does not split or broadcast compound measurements.
+
+Generate invented inputs and run the normal importer:
+
+```sh
+python -m tools.generate_typ_chamfer_demo --output-dir output/qualifier-demo
+python -m am_cmm transfer --form3 output/qualifier-demo/qualifier-candidate.xlsx --report output/qualifier-demo/report.pdf --quality-decision output/qualifier-demo/decision-candidate.json --output output/qualifier-demo/TEST_ONLY-draft-candidate.xlsx
+python -m am_cmm transfer --form3 output/qualifier-demo/qualifier-v512.xlsx --report output/qualifier-demo/report.pdf --quality-decision output/qualifier-demo/decision-v512.json --output output/qualifier-demo/TEST_ONLY-draft-v512.xlsx
+```
+
+| Check | Candidate Results / Tooling | v5.12-like Results / Tooling |
+| --- | --- | --- |
+| Lowercase diameter + TYP, 301A–D | G22:G25 `6.7142`, `6.7098`, `6.7226`, `6.7003`; J22:J25 `CMM` | F22:F25 same values; I22:I25 `CMM` |
+| Existing IMS diameter alias + TYP, 302A–B | G26:G27 `19.2670`, `19.2280`; J26:J27 `CMM` | F26:F27 same values; I26:I27 `CMM` |
+| Radius nominal + TYP, 303A–B | G28:G29 `2.7916`, `2.8053`; J28:J29 `CMM` | F28:F29 same values; I28:I29 `CMM` |
+| Complete chamfer text, 304A–B | G30:G31 `1.47 X 60°`, `1.53 X 60°`; J30:J31 blank | F30:F31 same tokens; I30:I31 blank |
+
+The saved drafts have 11 new Results: these ten plus the existing verified synthetic diameter at row 17. The unresolved repeated Dim 13 at row 18 stays blank; existing entries at rows 19–21, including numeric zero and a formula, stay intact. The two Radius rows retain `TOLERANCE_NOT_VERIFIED`. Coverage remains INCOMPLETE (11 of 13 source items copied, with existing populated targets unverified).
+
+Generate a different directory with `--actual 6.7191 --chamfer '1.49 x 59.8°'` and rerun to see saved G22/F22 and G30/F30 follow the changed source. Use `python -m pytest -q tests/test_typ_chamfer_transfer.py tests/test_scalar_typ_policy.py tests/test_annotation_policy.py` for focused checks and `python -m pytest -q` for the full suite. Desktop/Excel rendering and printing still need manual verification. This project uses no Linear tickets.

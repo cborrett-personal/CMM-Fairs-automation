@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
 import re
 
 from .models import ReportAnnotation
@@ -9,6 +10,7 @@ from .models import ReportAnnotation
 
 _BALLOON = re.compile(r"#BUB_([0-9]+)")
 _NUMBER = r"\+?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_CHAMFER = re.compile(rf"({_NUMBER}) *[Xx×] *({_NUMBER})°")
 _UNITS = {
     "distance": "",
     "diameter": "",
@@ -43,5 +45,10 @@ def inventory_annotations(annotations: tuple[ReportAnnotation, ...]) -> Annotati
 
 
 def supports_printed_value(type_label: str, text: str) -> bool:
-    units = _UNITS.get(" ".join(type_label.casefold().split()))
+    characteristic = " ".join(type_label.casefold().split())
+    if characteristic == "chamfer":
+        token = _CHAMFER.fullmatch(text)
+        return (token is not None and Decimal(token[1]) > 0
+                and 0 < Decimal(token[2]) < 180)
+    units = _UNITS.get(characteristic)
     return units is not None and re.fullmatch(_NUMBER + units, text) is not None

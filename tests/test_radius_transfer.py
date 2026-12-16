@@ -63,10 +63,11 @@ def test_radius_saves_exact_actual_with_explicit_tolerance_status(tmp_path, targ
 
 
 @pytest.mark.parametrize("requirement", [
-    "3.000", "Ø3.000", "SR3.000", "R3.000 MAX", "R3.000 TYP", "2X R3.000",
+    "3.000", "Ø3.000", "SR3.000", "R3.000 MAX", "R3.000 TYP TYP", "R3.000 typ", "R3.000TYP", "2X R3.000",
     "R3.000 REF", "R3.000 +0.010", "R3.000 ±", "R3.000 +0.010/", "R3.000 to R3.010",
     "R-3.000", "R0", "R3e0", "R3,000", "r3.000", "RNaN", "RInfinity",
-    "R3.000 ±0.010 extra", "RR3.000", "R3.000 / R3.010",
+    "R3.000 ±0.010 extra", "R3.000 MAX TYP", "R3.000 TYP MAX", "R3.000 ± TYP",
+    "TYP R3.000", "R3.000 TYPICAL", "RR3.000", "R3.000 / R3.010",
 ])
 def test_radius_does_not_infer_nominal_from_unsupported_or_partial_requirement(tmp_path, requirement):
     outcome = _run_radius(tmp_path, requirement=requirement)
