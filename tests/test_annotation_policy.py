@@ -68,6 +68,98 @@ def test_unique_exact_compatible_balloon_copies_printed_token(kind, token):
             for row in plan.review_rows if row["Status"] == "ANNOTATION"] == [(1, "#BUB_42"), (2, token)]
 
 
+@pytest.mark.parametrize("token", [
+    "1.000 X 45°",
+    "01.2000x044.5000°",
+    ".1250×.5000°",
+    "+.2500 X +89.9990°",
+    "2.50   ×  30.000°",
+    "1X179.999999999999999999999999999999999999999°",
+    "." + "0" * 400 + "1X45°",
+])
+def test_complete_positive_chamfer_preserves_entire_token_with_pending_review(token):
+    plan = plan_transfer(*form_report([target(kind="Chamfer")], payload(token)))
+
+    assert plan.writes == {"G17": token}
+    [write] = [row for row in plan.review_rows if row["Status"] == "TRANSFERRED_REVIEW_REQUIRED"]
+    assert write["Source kind"] == write["Source column"] == "Balloon text"
+    assert write["Source value"] == write["Value written"] == token
+    assert write["Source annotation"] == 2
+    assert write["Balloon label"] == "#BUB_42"
+    assert not write["CMM line"]
+    assert "ANNOTATION_REPORTED_VALUE" in write["Reason"]
+    assert "REQUIREMENT_VALIDATION_PENDING" in write["Reason"]
+    assert "conformity pending independent review" in write["Validation"]
+    assert "TOOLING_NOT_VERIFIED" in write["Validation"]
+    assert plan.metadata["validation_review"] == "1"
+    assert plan.metadata["oot"] == "0"
+
+
+@pytest.mark.parametrize("token", [
+    "-1X45°", "−1X45°", "-0.000X45°", "+0.000X45°", "0X45°",
+    "1X-45°", "1X−45°", "1X-0.000°", "1X+0.000°", "1X0°",
+    "1X180°", "1X180.000°", "1X180.000000000000000000000000000000000000001°", "1X181°",
+    "NaNX45°", "infX45°", "InfinityX45°", "1XNaN°", "1Xinf°", "1XInfinity°",
+    "1e-3X45°", "1X4.5e1°", "1mmX45°", "1X45deg", "1X45°mm",
+    "1X45", "X45°", "1X°", "1X45° TYP", "1X45° note", "1X45°X2",
+    "1X2X45°", "1XX45°", "1,25X45°", "1.X45°", "1X45.°",
+    " 1X45°", "1X45° ", "1\tX45°", "1X\t45°", "1\nX45°", "1\u00a0X45°",
+])
+def test_incomplete_or_nonpositive_chamfer_remains_unresolved(token):
+    plan = plan_transfer(*form_report([target(kind="Chamfer")], payload(token)))
+
+    assert not plan.writes
+    [review] = [row for row in plan.review_rows if row["Char No."] == "42"]
+    assert "ANNOTATION_VALUE_UNSUPPORTED" in review["Reason"]
+    assert review["Source value"] == token
+
+
+@pytest.mark.parametrize("kind", [
+    "Distance", "Diameter", "Radius", "Radii", "Angle", "Surface", "Note", "Chamfer detail",
+])
+def test_complete_chamfer_requires_explicit_chamfer_type(kind):
+    plan = plan_transfer(*form_report([target(kind=kind)], payload("1.000 X 45°")))
+
+    assert not plan.writes
+    [review] = [row for row in plan.review_rows if row["Char No."] == "42"]
+    assert "ANNOTATION_VALUE_UNSUPPORTED" in review["Reason"]
+
+
+def test_complete_chamfer_stays_held_on_machine_source_collision():
+    plan = plan_transfer(*form_report(
+        [target(kind="Chamfer")], payload("1.000 X 45°"), records=(reading(),),
+    ))
+
+    assert not plan.writes
+    reviews = [row for row in plan.review_rows if row["Char No."] == "42"]
+    assert {row["Source kind"] for row in reviews} == {"Machine record", "Balloon text"}
+    assert all("ANNOTATION_SOURCE_COLLISION" in row["Reason"] for row in reviews)
+
+
+@pytest.mark.parametrize("annotations", [
+    payload("1.000 X 45°") + (payload(page=3)[0],),
+    payload("1.000 X 45°") + (payload("1.000 X 45°")[1],),
+    (payload("1.000 X 45°")[1],),
+])
+def test_complete_chamfer_requires_one_label_and_one_payload(annotations):
+    plan = plan_transfer(*form_report([target(kind="Chamfer")], annotations))
+
+    assert not plan.writes
+    assert all("ANNOTATION_SOURCE_AMBIGUOUS" in row["Reason"]
+               for row in plan.review_rows if row["Char No."] == "42")
+
+
+def test_complete_chamfer_is_not_broadcast_to_suffix_targets():
+    plan = plan_transfer(*form_report(
+        [target("42A", "Chamfer"), target("42B", "Chamfer", row=18)], payload("1.000 X 45°"),
+    ))
+
+    assert not plan.writes
+    reviews = [row for row in plan.review_rows if row["Char No."] in {"42A", "42B"}]
+    assert len(reviews) == 2
+    assert all("INSTANCE_MAPPING_UNVERIFIED" in row["Reason"] for row in reviews)
+
+
 @pytest.mark.parametrize(("kind", "token"), [
     ("Distance", "-0.000"),
     ("Diameter", "-0.500"),

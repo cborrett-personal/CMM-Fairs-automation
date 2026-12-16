@@ -37,7 +37,7 @@ _DECIMAL = re.compile(_DECIMAL_TOKEN)
 _UNITS = re.compile(r"[A-Za-zµμ]+")
 _BALLOON = re.compile(r"#BUB_[0-9]+")
 _TYPED_NUMBER = rf"{_DECIMAL_TOKEN}(?:°|[A-Za-zµμ]{{1,3}})?"
-_TYPED_NOTE = re.compile(rf"(?:{_TYPED_NUMBER})(?: [Xx×] {_TYPED_NUMBER})?|PASS|UNABLE(?: TO MEASURE)?")
+_TYPED_NOTE = re.compile(rf"(?:{_TYPED_NUMBER})(?: *[Xx×] *{_TYPED_NUMBER})?|PASS|UNABLE(?: TO MEASURE)?")
 _PRIMARY_IDS = ("drawing", "part")
 _FIELD_NAMES = {
     "Drawing No.": "drawing",
