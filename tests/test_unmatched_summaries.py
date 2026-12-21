@@ -90,7 +90,7 @@ def test_cli_shows_unmatched_reading_and_both_totals(tmp_path):
         tmp_path / "report.pdf", record_overrides={5: {"dim": "999"}}, page_break_at=4
     )
     result = subprocess.run(
-        [sys.executable, "-m", "am_cmm", "transfer", "--form3", str(form3),
+        [sys.executable, "-m", "am_cmm", "transfer", "--legacy-strict", "--form3", str(form3),
          "--report", str(pdf), "--output", str(tmp_path / "draft.xlsx")],
         capture_output=True, text=True, cwd=ROOT,
     )

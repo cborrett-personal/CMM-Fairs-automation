@@ -1,12 +1,8 @@
 # CMM to FAIR transfer
 
-Current scope also includes uniquely balloon-labelled report-text results. Coverage reporting counts every machine record, balloon-text payload and measurement target; a correct partial transfer is visibly **INCOMPLETE**. See the balloon-text trial below.
+The local importer copies evidence from one or more CMM reports into a new draft of the job's Form 3 workbook. The CMM Review sheet records where each reading came from, which cells it reached and what still needs review. A&M retains review and sign-off. [Specification and numbered acceptance criteria](docs/spec.md)
 
-Local, deterministic transfer of verified CMM measurements into a new draft Form 3 workbook. A&M retains review and sign-off.
-
-The [blank A&M FAIR workbook](templates/am-fair-form3.xlsx) is available for layout and compatibility tests. Inspectors supply a job-specific copy with the drawing characteristics filled in. The importer saves a new workbook with verified measurements in Form 3 Results. Public measurement fixtures use synthetic data.
-
-This is a source-run tool for verified diameters, single distances and scalar radii. The AC12–AC15 slice adds the supplied blank template and GEOPAK repeat-mode report layout to PR1's baseline; AC16–AC19 adds the conservative Distance rule below. It does not approve a FAIR. Read the [specification and numbered acceptance criteria](docs/spec.md), [original delivery plan](docs/delivery-plan.md), [AC12–AC15 plan](docs/ac12-15-plan.md) and [single-distance plan](docs/superpowers/plans/2026-12-11-single-distance.md).
+Supply a Form 3 with the drawing characteristics filled in. The repository includes a blank layout reference and synthetic fixtures. [Blank A&M FAIR workbook](templates/am-fair-form3.xlsx)
 
 ## Install for the synthetic trial
 
@@ -35,18 +31,36 @@ python -m pytest -q
 python -m am_cmm
 ```
 
-In the window select `tests/fixtures/form3-candidate.xlsx` and `tests/fixtures/geopak.pdf`, click **Transfer results**, then **Open draft**. Repeat using `tests/fixtures/form3-v512.xlsx`. The window chooses a new `-CMM-draft.xlsx` name beside the selected workbook, adding a counter when necessary. An optional third selector accepts an exact-input decision JSON record. TEST ONLY records or an inherited TEST ONLY draft receive a `-TEST_ONLY-CMM-draft.xlsx` output name and prominent review warnings. Keep generated drafts and real records private and outside commits.
+In the window select `tests/fixtures/form3-candidate.xlsx` and `tests/fixtures/geopak.pdf`, click **Transfer results**, then **Open draft**. The fixture's labelled identities and units provide the context for this run. The window chooses a new `-CMM-draft.xlsx` name beside the input and adds a counter if needed. A TEST ONLY selection or an inherited TEST ONLY draft receives a `-TEST_ONLY-CMM-draft.xlsx` name.
+
+Select multiple PDFs together in **CMM reports**. For a package with multiple articles, enter one report's labelled serial in **Article**, or use an article name configured by report hash in a transfer options file. Run the transfer once for each article you need, opening each draft separately. An ambiguous article selection yields a review-only draft. Reports with identical content count once.
+
+Confirm pairing only after checking that the chosen reports belong to the workbook. Use **Use mm where units are absent** when you can establish the units. Printed identity and unit conflicts still block transfer. Only select reporting slots or positive scalar sizes when the applicable reporting convention is known. A transfer options JSON can also store scoped feature mappings, control columns and manual statement scopes. Filled fields and checked boxes in the window override the corresponding values in that file.
 
 ## Try the same service without a window
 
 ```sh
+python tools/generate_fixtures.py
 python -m am_cmm transfer --form3 tests/fixtures/form3-candidate.xlsx --report tests/fixtures/geopak.pdf --output output/draft-candidate.xlsx
-python -m am_cmm transfer --form3 tests/fixtures/form3-v512.xlsx --report tests/fixtures/geopak.pdf --output output/draft-v512.xlsx
+python -m am_cmm transfer --form3 tests/fixtures/form3-v512.xlsx --report tests/fixtures/geopak.pdf --report tests/fixtures/geopak.pdf --output output/draft-v512.xlsx
 ```
 
-Outputs must not already exist. Exit code 0 means a draft was produced without a document-wide block; individual cases may still require review. Exit code 2 means a document-wide block or input/output error. A document-wide block creates a review-only draft when the source workbook is readable and supported. Errors that prevent safely copying the workbook do not publish output.
+The second transfer repeats the PDF to demonstrate content deduplication. Open either draft and check the first Results cell (`G17` or `F17`) for `10.0042`. The next Results cell contains the two directly associated readings, `5.0040` and `5.0060`, on separate lines in printed order. CMM Review traces each reading. Repeated measurements can fill suffixed rows when an explicit mapping or confirmed reporting-slot convention establishes the assignment.
 
-PR1 publishes atomically using a hard link. Save to a local filesystem that supports hard links, such as APFS or NTFS. Unsupported destination storage fails without replacing a file; removable/network volumes need separate verification.
+Repeat `--report` for each PDF. Use `--article` to select a serial, `--confirm-pairing` for inspected combinations with missing identity and `--units-mm` for absent units. The convention flags are `--reporting-slots` and `--scalar-magnitude`. Use `--test-only` for experimental drafts and `--decision-reference` to record a decision reference. With `--options FILE`, explicit flags override their corresponding JSON values and omitted flags preserve them. Keep real inputs, profiles and generated drafts private.
+
+Provide a new output path on a local filesystem that supports hard links, such as APFS or NTFS. Exit code 0 means the importer saved a draft and may include held measurements or pending validation. Exit code 2 indicates a blocked transfer or an input/output error. If the workbook can safely be copied, the blocked run saves a draft with zero measurement writes and the reasons in CMM Review.
+
+Coverage distinguishes target rows, Result cells, selected readings and unique sources. Review includes partial targets, existing results, held and source-absent targets, orphan sources, other articles and validation still pending. Image-measurement tables need reliable structured readings and an approved feature map. Uncertain OCR readings and proposed mappings require review before they can supply Results.
+
+## Strict legacy profile and synthetic trials
+
+The following trials document the historical single-report rules. Use `--legacy-strict` to reproduce them. The `--quality-decision` option also selects this profile for compatibility with exact-input legacy records.
+
+```sh
+python -m am_cmm transfer --legacy-strict --form3 tests/fixtures/form3-candidate.xlsx --report tests/fixtures/geopak.pdf --output output/legacy-draft-candidate.xlsx
+python -m am_cmm transfer --legacy-strict --form3 tests/fixtures/form3-v512.xlsx --report tests/fixtures/geopak.pdf --output output/legacy-draft-v512.xlsx
+```
 
 Expected results:
 
@@ -57,9 +71,9 @@ Expected results:
 
 Each draft retains text `25.0500`, numeric zero and the blank-display formula in the next three Results cells. CMM Review lists both Char 13 readings (5.0040, 5.0060; CMM Lines 110 and 120), the preserved entries and the one transferred reading with report hash, PDF page 1, CMM Line 100, visual lines 7–8 and Actual source column. Neither input file changes.
 
-Desktop, CLI and workbook summaries count unresolved Form 3 targets separately from unmatched CMM readings. A target is unresolved when it is neither transferred nor preserved as an existing result. A source reading is unmatched when it has neither an individual Form 3 target nor a possible suffixed parent group. The two Char 13 candidates belong to one unresolved target and are not counted again as unmatched. A report-only Dim 999 is reported with its value and source location even if all workbook targets are already accounted for. Parent-group source readings have a separate count and `INSTANCE_MAPPING_UNVERIFIED` status, with candidate target keys but no assigned destination.
+The strict profile's CLI and workbook summaries count unresolved Form 3 targets separately from unmatched CMM readings. A target is unresolved when it is neither transferred nor preserved as an existing result. A source reading is unmatched when it has neither an individual Form 3 target nor a possible suffixed parent group. The two Char 13 candidates belong to one unresolved target and are not counted again as unmatched. A report-only Dim 999 is reported with its value and source location even if all workbook targets are already accounted for. Parent-group source readings have a separate count and `INSTANCE_MAPPING_UNVERIFIED` status, with candidate target keys but no assigned destination.
 
-## Supported scope
+## Strict profile scope
 
 - Discover the unique Form 3 worksheet and column/merged anchors using numbered headings. Sheet name and coordinates are not trusted. Neither synthetic layout represents a confirmed current A&M master.
 - Match explicit Dim No. to Char No. Numeric Char No. values use General or `0` display format. PR1 withholds all measurement writes for a Char No. formula that could hide a duplicate key; it preserves and identifies that formula. This differs from a supported header identity reference or an existing Result formula. Validated Diameter pairs and supported Distance pairs transfer from Actual with printed precision retained, after millimetre, nominal and tolerance checks.
@@ -82,13 +96,13 @@ Before a real pilot, manually verify on both operating systems: file pickers, Tr
 
 The public template is a layout reference with blank requirements and results. The inspector supplies the completed characteristic requirements in their own job workbook. The importer always copies that job workbook; it does not replace it with a new template.
 
-Generate a disposable template copy with invented job details and a two-page synthetic report, then run the ordinary importer:
+Generate a disposable template copy with invented job details and a two-page synthetic report, then run the strict legacy importer:
 
 ```sh
 python tools/generate_template_demo.py --output-dir output/template-demo
-python -m am_cmm transfer --form3 output/template-demo/seeded-job.xlsx --report output/template-demo/report.pdf --output output/template-demo/draft.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/template-demo/seeded-job.xlsx --report output/template-demo/report.pdf --output output/template-demo/draft.xlsx
 python tools/generate_template_demo.py --output-dir output/template-changed --actual 10.0064
-python -m am_cmm transfer --form3 output/template-demo/seeded-job.xlsx --report output/template-changed/report.pdf --output output/template-changed/draft.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/template-demo/seeded-job.xlsx --report output/template-changed/report.pdf --output output/template-changed/draft.xlsx
 ```
 
 Reopen the saved drafts: Results G17 changes from text `10.0042` to `10.0064`; G30 is `8.0020`, G43 is `12.0101` (flagged out of tolerance), and their Tooling cells J17/J30/J43 contain `CMM`. The two candidates for the ambiguous diameter leave G44/J44 blank. All three eligible diameters are processed by the same rule. The later group-PASS policy also copies the fixture’s one printed PASS to Char 13A–D (G46:G49), with N/A inspection placeholders and yellow review highlighting: seven new Results in total. Other uncovered rows remain unfilled with reasons. The tests verify input hashes and unchanged workbook parts, not just review-sheet entries.
@@ -103,7 +117,7 @@ An already documented decision can be supplied through `--quality-decision path/
 
 ```sh
 python tools/generate_distance_demo.py --output-dir output/distance-demo
-python -m am_cmm transfer --form3 output/distance-demo/distance-candidate.xlsx --report output/distance-demo/distance.pdf --output output/distance-demo/draft.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/distance-demo/distance-candidate.xlsx --report output/distance-demo/distance.pdf --output output/distance-demo/draft.xlsx
 ```
 
 The synthetic candidate journey keeps the original diameter in G17/J17 and adds Char 45's Actual `6.4148` as text in G22 with CMM in J22. The two Char 46 candidates leave G23/J23 blank. Existing text, zero and blank-display formula entries remain unchanged. See CMM Review for each source page, CMM line, Actual value and resolved destination. Generate a second directory with `--actual 6.4210` and rerun against the same source workbook to verify that the saved result follows the changed Actual.
@@ -117,7 +131,7 @@ An exact plain nominal can transfer after the normal identity, units, ownership,
 Try synthetic inputs with `python tools/generate_nominal_demo.py --output-dir output/nominal-demo`, then:
 
 ```sh
-python -m am_cmm transfer --form3 output/nominal-demo/nominal-candidate.xlsx --report output/nominal-demo/nominal.pdf --output output/nominal-demo/draft.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/nominal-demo/nominal-candidate.xlsx --report output/nominal-demo/nominal.pdf --output output/nominal-demo/draft.xlsx
 ```
 
 The candidate draft saves G17=`10.0042` and G22=`6.4148` as text, with CMM in J17/J22 and two outstanding tolerance-review obligations. The two repeated characteristics remain blank; existing entries remain unchanged. The v5.12-like input uses F17/F22 and I17/I22. Generate another directory using `--actual 6.4210` to prove the saved value follows its source.
@@ -132,7 +146,7 @@ For literal General-format numeric requirements only, a serialization artifact m
 
 ## Grouped review and TEST ONLY replays: AC30–AC35
 
-The normal two-file transfer still applies the default verified scalar rules. A readable Distance requirement ending in `ALONG THE GROOVE` retains its complete text, including line breaks. A unique numbered measurement can copy with feature-scope validation pending; explicit matching groove wording verifies scope, and conflicting/negated wording withholds it. Unresolved equal-spacing relationships and undecoded IMS symbols remain in review.
+The strict legacy profile applies the verified scalar rules. A readable Distance requirement ending in `ALONG THE GROOVE` retains its complete text, including line breaks. A unique numbered measurement can copy with feature-scope validation pending; explicit matching groove wording verifies scope, and conflicting/negated wording withholds it. Unresolved equal-spacing relationships and undecoded IMS symbols remain in review.
 
 For a historical experiment awaiting Quality confirmation, an exact-input JSON record may explicitly set `purpose: "test-only"`. Optional reporting fields are:
 
@@ -147,7 +161,7 @@ For a historical experiment awaiting Quality confirmation, an exact-input JSON r
 
 These are additions to the required input hashes and reference, not a complete record. Each field is opt-in. Magnitude verifies the original signed arithmetic and reverses asymmetric tolerance bounds; other scalar families retain their sign rules. Form fallback requires a scalar record and selects Actual, otherwise Deviation, otherwise Error. Historical Position/Concentricity selects the printed Deviation and retains original axis/component evidence, with a legacy-conflict warning where applicable. Complete parenthesized nominals retain REFERENCE status. None of these test-only rules approves the FAIR or supplies missing instance identity. Unknown geometric requirement validation remains pending, without a conformity verdict.
 
-CLI and desktop load the same record; both reject stale hashes. Production `quality` records cannot enable these unapproved reporting conventions. TEST ONLY labels persist when an experimental draft is reimported, without inheriting permission to apply its old reporting rules. Summaries distinguish total transfers, transfers requiring tolerance/other validation, unresolved targets, group-associated source readings and true unmatched readings. Review retains raw selected column/value, signed source data, requirement/font provenance and the source-to-destination trace.
+The strict legacy importer rejects stale hashes in a decision record. Production `quality` records cannot enable these unapproved reporting conventions. TEST ONLY labels persist when an experimental draft is reimported, without inheriting permission to apply its old reporting rules. Summaries distinguish total transfers, transfers requiring tolerance/other validation, unresolved targets, group-associated source readings and true unmatched readings. Review retains raw selected column/value, signed source data, requirement/font provenance and the source-to-destination trace.
 
 Run the saved-cell regression journeys, including real generated PDF component evidence, with:
 
@@ -167,11 +181,11 @@ From the repository root, generate synthetic inputs and run the same importer:
 
 ```sh
 python -m tools.generate_balloon_text_demo --output-dir output/balloon-demo
-python -m am_cmm transfer --form3 output/balloon-demo/balloon-candidate.xlsx --report output/balloon-demo/balloon-report.pdf --output output/balloon-demo/draft-candidate.xlsx
-python -m am_cmm transfer --form3 output/balloon-demo/balloon-v512.xlsx --report output/balloon-demo/balloon-report.pdf --output output/balloon-demo/draft-v512.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/balloon-demo/balloon-candidate.xlsx --report output/balloon-demo/balloon-report.pdf --output output/balloon-demo/draft-candidate.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/balloon-demo/balloon-v512.xlsx --report output/balloon-demo/balloon-report.pdf --output output/balloon-demo/draft-v512.xlsx
 ```
 
-Or select either synthetic XLSX and the PDF in the desktop window and click Transfer results/Open draft. No decision record is needed for these invented, explicitly unit-labelled inputs.
+These invented, explicitly unit-labelled inputs need no decision record.
 
 | Check | Candidate Results / Tooling | v5.12-like Results / Tooling |
 | --- | --- | --- |
@@ -190,7 +204,7 @@ Generate a second directory with `--actual 6.4210` and rerun against the origina
 
 ## Explicit instance-mapping trial: AC43–AC49
 
-Repeated parent balloons can now reach lettered rows when an exact-input decision record documents their meaning. Without a rule they retain the existing review behavior. The optional JSON record is selected in the desktop window or passed as `--quality-decision`; it is tied to both input hashes and cannot be reused after either input changes.
+Repeated parent balloons can now reach lettered rows when an exact-input decision record documents their meaning. Without a rule they retain the existing review behavior. Pass the optional JSON record as `--quality-decision`. It is tied to both input hashes.
 
 Two policies are available. `explicit` / `physical-locations` binds each machine target to its exact printed element number, complete element name and characteristic, or binds a text target to a PDF page and visual line. `report-order` / `result-slots` explicitly authorizes contiguous A…N slots in printed PDF page/visual-line order. Program line numbers, parser order and measured values never establish that order. Every rule needs a documented reference. A `quality` record asserts documented approval; an experimental `test-only` record labels the output TEST ONLY. No private instance convention is enabled by this synthetic demonstration.
 
@@ -203,12 +217,12 @@ flowchart LR
   V -->|Unverified measurement| R
 ```
 
-Generate the invented two-page report, both workbook layouts and their complete JSON records, then use the normal importer:
+Generate the invented two-page report, both workbook layouts and their complete JSON records, then use the strict legacy importer:
 
 ```sh
 python -m tools.generate_instance_mapping_demo --output-dir output/instance-demo
-python -m am_cmm transfer --form3 output/instance-demo/instance-candidate.xlsx --report output/instance-demo/report.pdf --quality-decision output/instance-demo/mapping-candidate.json --output output/instance-demo/TEST_ONLY-draft-candidate.xlsx
-python -m am_cmm transfer --form3 output/instance-demo/instance-v512.xlsx --report output/instance-demo/report.pdf --quality-decision output/instance-demo/mapping-v512.json --output output/instance-demo/TEST_ONLY-draft-v512.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/instance-demo/instance-candidate.xlsx --report output/instance-demo/report.pdf --quality-decision output/instance-demo/mapping-candidate.json --output output/instance-demo/TEST_ONLY-draft-candidate.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/instance-demo/instance-v512.xlsx --report output/instance-demo/report.pdf --quality-decision output/instance-demo/mapping-v512.json --output output/instance-demo/TEST_ONLY-draft-v512.xlsx
 ```
 
 Open the saved drafts in Excel and check:
@@ -234,12 +248,12 @@ Diameter requirements accept `ø` alongside `Ø` and `⌀`. Diameter and Radius/
 
 Explicitly matched Chamfer text can copy a complete positive length and angle token such as `1.47 X 60°`. `X`, `x` and `×` separators are recognised; both components must be positive fixed decimals and the angle must be below 180°. Results retain the entire printed token. Requirement/conformity validation remains pending, existing Tooling is preserved and blank Tooling stays blank. This does not split or broadcast compound measurements.
 
-Generate invented inputs and run the normal importer:
+Generate invented inputs and run the strict legacy importer:
 
 ```sh
 python -m tools.generate_typ_chamfer_demo --output-dir output/qualifier-demo
-python -m am_cmm transfer --form3 output/qualifier-demo/qualifier-candidate.xlsx --report output/qualifier-demo/report.pdf --quality-decision output/qualifier-demo/decision-candidate.json --output output/qualifier-demo/TEST_ONLY-draft-candidate.xlsx
-python -m am_cmm transfer --form3 output/qualifier-demo/qualifier-v512.xlsx --report output/qualifier-demo/report.pdf --quality-decision output/qualifier-demo/decision-v512.json --output output/qualifier-demo/TEST_ONLY-draft-v512.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/qualifier-demo/qualifier-candidate.xlsx --report output/qualifier-demo/report.pdf --quality-decision output/qualifier-demo/decision-candidate.json --output output/qualifier-demo/TEST_ONLY-draft-candidate.xlsx
+python -m am_cmm transfer --legacy-strict --form3 output/qualifier-demo/qualifier-v512.xlsx --report output/qualifier-demo/report.pdf --quality-decision output/qualifier-demo/decision-v512.json --output output/qualifier-demo/TEST_ONLY-draft-v512.xlsx
 ```
 
 | Check | Candidate Results / Tooling | v5.12-like Results / Tooling |
@@ -260,12 +274,12 @@ A unique printed `#BUB_n` followed by one literal `PASS`, with no competing mach
 
 For each new PASS, blank inspection fields 10 Tooling, 11 Nonconformance Number and 12 Additional/Comments receive `N/A` where their headings and cells are uniquely validated. Existing methods, notes, zero and formulas remain unchanged. The new PASS and associated literal/new N/A cells are light yellow for engineer review. CMM Review retains the shared source, complete group, page/visual lines, destinations and `ENGINEER_REVIEW_REQUIRED`. N/A is a placeholder, not a verified method or sign-off.
 
-Try both synthetic layouts through the normal importer:
+Try both synthetic layouts through the strict legacy importer:
 
 ```sh
 python -m tools.generate_group_pass_demo --output-dir /tmp/cmm-group-pass-demo
-python -m am_cmm transfer --form3 /tmp/cmm-group-pass-demo/group-pass-candidate.xlsx --report /tmp/cmm-group-pass-demo/report.pdf --output /tmp/cmm-group-pass-demo/candidate-draft.xlsx
-python -m am_cmm transfer --form3 /tmp/cmm-group-pass-demo/group-pass-v512.xlsx --report /tmp/cmm-group-pass-demo/report.pdf --output /tmp/cmm-group-pass-demo/v512-draft.xlsx
+python -m am_cmm transfer --legacy-strict --form3 /tmp/cmm-group-pass-demo/group-pass-candidate.xlsx --report /tmp/cmm-group-pass-demo/report.pdf --output /tmp/cmm-group-pass-demo/candidate-draft.xlsx
+python -m am_cmm transfer --legacy-strict --form3 /tmp/cmm-group-pass-demo/group-pass-v512.xlsx --report /tmp/cmm-group-pass-demo/report.pdf --output /tmp/cmm-group-pass-demo/v512-draft.xlsx
 ```
 
 | Saved inspection fields | Candidate | v5.12-like |

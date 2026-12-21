@@ -16,7 +16,7 @@ def test_help_runs_without_starting_desktop():
 def test_cli_normal_transfer_uses_two_real_synthetic_inputs(tmp_path):
     output = tmp_path / "draft.xlsx"
     result = subprocess.run(
-        [sys.executable, "-m", "am_cmm", "transfer", "--form3", "tests/fixtures/form3-candidate.xlsx",
+        [sys.executable, "-m", "am_cmm", "transfer", "--legacy-strict", "--form3", "tests/fixtures/form3-candidate.xlsx",
          "--report", "tests/fixtures/geopak.pdf", "--output", str(output)],
         capture_output=True, text=True, cwd=ROOT,
     )

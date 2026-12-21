@@ -443,7 +443,8 @@ def test_cli_desktop_and_workbook_keep_written_warning_separate_from_unresolved(
     assert "3 transferred" in formatted
     assert "1 unresolved Form 3 target" in formatted and "1 unmatched CMM reading" in formatted
     assert "A&M review and sign-off required" in formatted
-    status = main(["transfer", "--form3", str(source), "--report", str(pdf), "--output", str(tmp_path / "cli.xlsx")])
+    status = main(["transfer", "--legacy-strict", "--form3", str(source), "--report", str(pdf),
+                   "--output", str(tmp_path / "cli.xlsx")])
     printed = capsys.readouterr().out
     assert status == 0
     for text in ("3 transferred", "2 transferred with tolerance unverified", "1 unresolved Form 3 target", "1 unmatched CMM reading"):

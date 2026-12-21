@@ -24,6 +24,16 @@ class Measurement:
     detail_nominal: str = ""
     detail_actual: str = ""
     actual_column: str = "Actual"
+    balloon_label: str = ""
+    balloon_location: tuple[int, int] | None = None
+    blank_dim_context: str = ""
+    preceding_dim_no: str = ""
+    source_verified: bool = True
+    source_bbox: tuple[float, float, float, float] | None = None
+    source_crop: str = ""
+    component: str = ""
+    source_unit: str = ""
+    extraction_flags: tuple[str, ...] = ()
 
     @property
     def is_scalar(self) -> bool:
