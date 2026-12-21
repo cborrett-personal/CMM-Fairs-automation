@@ -27,7 +27,7 @@ _REPEAT_DETAIL_HEADING = ("No.", "El.no.", "Characteristic", "", "", "Lower tol.
 _REPEAT_HEADER_PAIRS = (("Date / time", "Customer"), ("Drawing No.", "Serial No."),
                         ("Issue No.", "Inspector"), ("Title", "Notes"))
 _REPEAT_FOOTER = re.compile(
-    r"GEOPAK CMM repeat mode in MCOSMOS-3 v[0-9]+\.[0-9]+\.[0-9]+ - Page ([0-9]+) of ([0-9]+) -"
+    r"GEOPAK CMM repeat mode in MCOSMOS-3 v[0-9]+\.[0-9]+(?:\.[0-9]+)? - Page ([0-9]+) of ([0-9]+) -"
 )
 _ALIGNMENT = 4.0  # Point allowance for left-aligned text in the supported table.
 _LINE_TOLERANCE = 2.0
@@ -35,9 +35,20 @@ _INTEGER = re.compile(r"[0-9]+")
 _DECIMAL_TOKEN = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
 _DECIMAL = re.compile(_DECIMAL_TOKEN)
 _UNITS = re.compile(r"[A-Za-zµμ]+")
-_BALLOON = re.compile(r"#BUB_[0-9]+")
-_TYPED_NUMBER = rf"{_DECIMAL_TOKEN}(?:°|[A-Za-zµμ]{{1,3}})?"
-_TYPED_NOTE = re.compile(rf"(?:{_TYPED_NUMBER})(?: *[Xx×] *{_TYPED_NUMBER})?|PASS|UNABLE(?: TO MEASURE)?")
+_CARTESIAN_AXES = ("X", "Y", "Z")
+_POLAR_AXES = ("Rxy", "Rzx", "Ryz")
+_BALLOON = re.compile(r"#?\s*BUB(?:\s*_\s*|\s+)([0-9]+)", re.IGNORECASE)
+_FEATURE_INSTANCE = re.compile(r"(.+)_([0-9]+)")
+_TYPED_NUMBER = rf"{_DECIMAL_TOKEN}(?:\s*(?:°|[A-Za-zµμ]{{1,3}}))?"
+_TYPED_READING = re.compile(
+    rf"(?:R(?:A)?\s*|Ø\s*)?{_TYPED_NUMBER}(?:\s*[X×]\s*{_TYPED_NUMBER})?"
+    r"|PASS(?:\s*[X×]\s*[0-9]+)?",
+    re.IGNORECASE,
+)
+_INABILITY = re.compile(
+    r"UNABLE(?: TO MEASURE| TO CHECK (?:#?BUB\s+)?[0-9]+(?:\s*[-–]\s*[0-9]+)?)?",
+    re.IGNORECASE,
+)
 _PRIMARY_IDS = ("drawing", "part")
 _FIELD_NAMES = {
     "Drawing No.": "drawing",
@@ -71,6 +82,22 @@ class _VisualLine:
     @property
     def text(self) -> str:
         return " ".join(word.text for word in self.words)
+
+
+@dataclass
+class _RepeatContext:
+    marker: ReportAnnotation | None = None
+    previous_record: Measurement | None = None
+
+    def clear(self) -> None:
+        self.marker = None
+        self.previous_record = None
+
+
+def balloon_number(label: str) -> str | None:
+    """Return the printed digits of a recognized GEOPAK balloon marker."""
+    match = _BALLOON.fullmatch(label.strip())
+    return match[1] if match else None
 
 
 def _visual_lines(page: Page) -> list[_VisualLine]:
@@ -312,75 +339,130 @@ def _repeat_values(cells: tuple[str, ...] | None) -> bool:
     dim, line, element, axis, nominal, upper, actual, deviation, graphic = cells
     return bool(
         (not dim or _INTEGER.fullmatch(dim)) and _INTEGER.fullmatch(line) and element
-        and axis in ("", "X", "Y", "Z") and _DECIMAL.fullmatch(upper) and not graphic
+        and axis in ("", *_CARTESIAN_AXES, *_POLAR_AXES) and _DECIMAL.fullmatch(upper) and not graphic
         and all(not value or _DECIMAL.fullmatch(value) for value in (nominal, actual, deviation))
     )
 
 
-def _repeat_detail(cells: tuple[str, ...] | None) -> bool:
+def _repeat_detail(cells: tuple[str, ...] | None, first_axis: str, first_actual: str) -> bool:
     if cells is None:
         return False
     dim, element, characteristic, axis, nominal, lower, actual, error, graphic = cells
+    has_element = _INTEGER.fullmatch(element)
+    formula_without_element = not element and characteristic.casefold() == "formula calculation" and first_actual
     return bool(
-        not dim and _INTEGER.fullmatch(element) and re.search(r"[A-Za-z]", characteristic)
-        and axis in ("", "X", "Y", "Z") and (not nominal or axis)
+        not dim and (has_element or formula_without_element) and re.search(r"[A-Za-z]", characteristic)
+        and axis in ("", *_CARTESIAN_AXES, "PH") and (not nominal or axis)
+        and ((first_axis in _POLAR_AXES) == (axis == "PH"))
         and _DECIMAL.fullmatch(lower) and not graphic
         and all(not value or _DECIMAL.fullmatch(value) for value in (nominal, actual, error))
     )
 
 
+def _blank_dim_context(
+    previous: Measurement | None, line_no: str, name: str, element: str, characteristic: str,
+    axis: str, detail_axis: str,
+) -> tuple[str, str]:
+    # These observations describe adjacent source records. Only the printed
+    # Dim column establishes a dimension association.
+    if previous and (preceding_dim := previous.dim_no or previous.preceding_dim_no):
+        if (
+            line_no == previous.line_no and name == previous.element_name and element == previous.element_no
+            and characteristic in ("Position X", "Position Y", "Position Z")
+            and characteristic != previous.characteristic
+        ):
+            return "possible_construction", preceding_dim
+        prior_feature = _FEATURE_INSTANCE.fullmatch(previous.element_name)
+        next_feature = _FEATURE_INSTANCE.fullmatch(name)
+        if (
+            prior_feature and next_feature and prior_feature[1] == next_feature[1]
+            and int(next_feature[2]) == int(prior_feature[2]) + 1
+            and line_no != previous.line_no and element != previous.element_no
+            and (characteristic, axis, detail_axis) == (previous.characteristic, previous.axis, previous.detail_axis)
+        ):
+            return "possible_continuation", preceding_dim
+    return "unidentified", ""
+
+
+def _repeat_annotation(
+    line: _VisualLine, page: int, context: _RepeatContext,
+) -> ReportAnnotation | None:
+    if not 40 <= line.words[0].left <= 45 or any(
+        not -1 <= right.left - left.right <= _ALIGNMENT
+        for left, right in zip(line.words, line.words[1:])
+    ):
+        return None
+
+    text = line.text
+    right = line.words[-1].right
+    if right <= 115 and balloon_number(text) is not None:
+        context.marker = ReportAnnotation(
+            page, (line.number,), text, text, "Typed balloon label without a verified machine dimension association.",
+        )
+        return context.marker
+    if (right <= 115 and _TYPED_READING.fullmatch(text)) or (right <= 190 and _INABILITY.fullmatch(text)):
+        label = context.marker.balloon_label if context.marker else ""
+        return ReportAnnotation(
+            page, (line.number,), text, label, "Typed reading or note without a verified machine value column.",
+        )
+    return None
+
+
 def _read_repeat_records(
-    lines: list[_VisualLine], page: int, detail_gap: float, issues: list[str],
+    lines: list[_VisualLine], page: int, detail_gap: float, issues: list[str], context: _RepeatContext,
 ) -> tuple[list[Measurement], list[ReportAnnotation]]:
     records = []
     annotations = []
-    label = ""
     index = 0
     while index < len(lines):
         line = lines[index]
         index += 1
-        if 40 <= line.words[0].left <= 45:
-            text = line.text
-            if line.words[-1].right <= 87 and _BALLOON.fullmatch(text):
-                label = text
-                annotations.append(ReportAnnotation(
-                    page, (line.number,), text, label, "Typed balloon label without a verified machine dimension association.",
-                ))
-                continue
-            note_right = 145 if text == "UNABLE TO MEASURE" else 87
-            contiguous = all(
-                -1 <= right.left - left.right <= _ALIGNMENT
-                for left, right in zip(line.words, line.words[1:])
-            )
-            if label and _TYPED_NOTE.fullmatch(text) and line.words[-1].right <= note_right and contiguous:
-                annotations.append(ReportAnnotation(
-                    page, (line.number,), text, label, "Typed reading or note without a verified machine value column.",
-                ))
-                continue
-        label = ""
+        annotation = _repeat_annotation(line, page, context)
+        if annotation:
+            annotations.append(annotation)
+            context.previous_record = None
+            continue
+
+        marker = context.marker
+        context.marker = None
         cells = _repeat_columns(line)
         if not _repeat_values(cells):
+            context.clear()
             issues.append(f"PDF page {page}, line {line.number}: unrecognized measurement row {line.text!r}.")
             continue
+        dim, line_no, element_name, axis, nominal, upper, actual, deviation, _ = cells
         detail = lines[index] if index < len(lines) else None
         detail_cells = _repeat_columns(detail) if detail else None
-        if detail is None or abs(detail.top - line.top - detail_gap) > _LINE_TOLERANCE or not _repeat_detail(detail_cells):
+        if (
+            detail is None or abs(detail.top - line.top - detail_gap) > _LINE_TOLERANCE
+            or not _repeat_detail(detail_cells, axis, actual)
+        ):
+            context.clear()
             issues.append(f"PDF page {page}, line {line.number}: missing or invalid measurement detail after {line.text!r}.")
             continue
-        dim, line_no, element_name, axis, nominal, upper, actual, deviation, _ = cells
         _, element, characteristic, detail_axis, detail_nominal, lower, detail_actual, error, _ = detail_cells
-        if characteristic.casefold() == "diameter" and not nominal:
+        missing_diameter_nominal = characteristic.casefold() == "diameter" and not nominal
+        if missing_diameter_nominal:
+            context.clear()
             issues.append(f"PDF page {page}, line {line.number}: missing diameter nominal.")
-        records.append(Measurement(
+        blank_context, preceding_dim = ("", "") if dim else _blank_dim_context(
+            context.previous_record, line_no, element_name, element, characteristic, axis, detail_axis,
+        )
+        record = Measurement(
             dim_no=dim, line_no=line_no, element_no=element, characteristic=characteristic,
             nominal=nominal, upper=upper, lower=lower, actual=actual, error=error, page=page,
             visual_lines=(line.number, detail.number), raw_text=f"{line.text}\n{detail.text}",
             element_name=element_name, deviation=deviation, axis=axis, detail_axis=detail_axis,
             detail_nominal=detail_nominal, detail_actual=detail_actual,
-        ))
+            balloon_label=marker.balloon_label if marker else "",
+            balloon_location=(marker.page, marker.visual_lines[0]) if marker else None,
+            blank_dim_context=blank_context, preceding_dim_no=preceding_dim,
+        )
+        records.append(record)
+        context.previous_record = None if missing_diameter_nominal else record
         index += 1
-    if not records:
-        issues.append(f"PDF page {page}: no complete measurement records found.")
+    if not records and not annotations:
+        issues.append(f"PDF page {page}: no complete measurement records or annotations found.")
     return records, annotations
 
 
@@ -407,17 +489,31 @@ def _repeat_images_valid(
     return True
 
 
+def _merge_page_metadata(
+    report: dict[str, str], fields: dict[str, str], page: int, issues: list[str],
+) -> None:
+    for key, value in fields.items():
+        if key in report and report[key] != value:
+            issues.append(f"PDF page {page}: conflicting {key} {value!r}; earlier page has {report[key]!r}.")
+        else:
+            report[key] = value
+
+
 def _read_repeat_page(
     page: Page, lines: list[_VisualLine], count: int, issues: list[str],
+    context: _RepeatContext, report_metadata: dict[str, str],
 ) -> tuple[dict[str, str], list[Measurement], list[ReportAnnotation]]:
+    issue_count = len(issues)
     number = page.page_number
     heading = _REPEAT_HEADING if number == 1 else ("Dim.", *_REPEAT_HEADING[1:])
     heading_text = " ".join(cell for cell in heading if cell)
     header_index = next((index for index, line in enumerate(lines) if line.text == heading_text), None)
     if header_index is None or header_index + 2 >= len(lines):
         issues.append(f"PDF page {number}: missing supported repeat-mode GEOPAK measurement headings.")
+        context.clear()
         return {}, [], []
     metadata, metadata_top = _repeat_metadata(lines[:header_index], number, issues)
+    _merge_page_metadata(report_metadata, metadata, number, issues)
     header, detail_header = lines[header_index:header_index + 2]
     gap = detail_header.top - header.top
     if (
@@ -425,15 +521,20 @@ def _read_repeat_page(
         or _repeat_columns(detail_header) != _REPEAT_DETAIL_HEADING
     ):
         issues.append(f"PDF page {number}, lines {header.number}–{detail_header.number}: invalid measurement columns.")
+        context.clear()
         return metadata, [], []
     footer = lines[-1]
     mark = _REPEAT_FOOTER.fullmatch(footer.text)
     if mark is None or mark.groups() != (str(number), str(count)) or not 25 <= page.height - footer.top <= 60:
         issues.append(f"PDF page {number}, line {footer.number}: expected GEOPAK footer for Page {number} of {count}.")
+    if len(issues) != issue_count:
+        context.clear()
     end_index = -1 if mark else len(lines)
-    records, annotations = _read_repeat_records(lines[header_index + 2:end_index], number, gap, issues)
+    records, annotations = _read_repeat_records(lines[header_index + 2:end_index], number, gap, issues, context)
     if not _repeat_images_valid(page, lines, records, metadata_top, footer.top):
         issues.append(f"PDF_TABLE_IMAGE_UNVERIFIED: PDF page {number} has image content outside the decorative regions.")
+    if len(issues) != issue_count:
+        context.clear()
     return metadata, records, annotations
 
 
@@ -474,6 +575,7 @@ def parse_cmm(path: Path) -> ParsedReport:
     annotations: list[ReportAnnotation] = []
     missing_unit_pages: list[int] = []
     repeat_mode = False
+    repeat_context = _RepeatContext()
     try:
         with BytesIO(data) as stream, pdfplumber.open(stream) as pdf:
             if pdf.doc.encryption is not None:
@@ -486,25 +588,24 @@ def parse_cmm(path: Path) -> ParsedReport:
                 except Exception:
                     # Preserve evidence from readable pages even when extraction fails elsewhere.
                     issues.append(f"PDF page {page.page_number}: could not read supported horizontal measurement text.")
+                    repeat_context.clear()
                     continue
                 if page.page_number == 1:
                     repeat_mode = bool(lines and lines[0].text == "Measurement Report")
                 if repeat_mode:
-                    page_metadata, page_records, page_annotations = _read_repeat_page(page, lines, len(pdf.pages), issues)
+                    page_metadata, page_records, page_annotations = _read_repeat_page(
+                        page, lines, len(pdf.pages), issues, repeat_context, metadata,
+                    )
                     annotations.extend(page_annotations)
                     if "units" not in page_metadata:
                         missing_unit_pages.append(page.page_number)
                 else:
                     page_metadata, page_records = _read_page(page, lines, len(pdf.pages), issues)
+                    _merge_page_metadata(metadata, page_metadata, page.page_number, issues)
                 records.extend(page_records)
                 primary = {(key, page_metadata[key]) for key in _PRIMARY_IDS if key in page_metadata}
                 if primary:
                     page_identities[page.page_number] = primary
-                for key, value in page_metadata.items():
-                    if key in metadata and metadata[key] != value:
-                        issues.append(f"PDF page {page.page_number}: conflicting {key} {value!r}; earlier page has {metadata[key]!r}.")
-                    else:
-                        metadata[key] = value
     except PdfminerException as exc:
         if exc.args and isinstance(exc.args[0], PDFEncryptionError):
             issues.append("The PDF is encrypted.")
@@ -515,6 +616,8 @@ def parse_cmm(path: Path) -> ParsedReport:
         issues.append("Could not read the PDF document.")
 
     _validate_page_identities(page_identities, issues)
+    if repeat_mode and not records and not any(a.text != a.balloon_label for a in annotations):
+        issues.append("The repeat-mode report contains no complete measurement records or manual readings.")
     units = metadata.pop("units", "")
     warnings = tuple(f"PDF {key} is missing." for key in ("revision", "serial") if key not in metadata)
     if missing_unit_pages:

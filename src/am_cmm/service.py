@@ -4,7 +4,9 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
+from os.path import lexists
 from pathlib import Path
+from typing import TYPE_CHECKING
 import json
 import re
 
@@ -12,6 +14,9 @@ from .instances import resolve_instance_mappings
 from .verdicts import resolve_group_passes
 
 from .annotations import inventory_annotations, supports_printed_value
+
+if TYPE_CHECKING:
+    from .packet_models import TargetDecision, TransferOptions
 
 RULE = "reported-group-pass-mm-v10"
 _ANNOTATION_COLLISION = (
@@ -44,6 +49,22 @@ class TransferOutcome:
     instance_mapping_review_count: int = 0
     coverage: dict[str, int | str] = field(default_factory=dict)
     instance_mapping_errors: int = 0
+
+
+@dataclass(frozen=True)
+class PacketOutcome:
+    output_path: Path
+    blocked: bool
+    messages: tuple[str, ...]
+    test_only: bool
+    coverage: dict[str, int | str]
+    review_count: int
+    transferred: int
+    kept_existing: int
+    out_of_tolerance: int
+    unmatched_source_count: int
+    validation_review_count: int
+    target_outcomes: "tuple[TargetDecision, ...]"
 
 
 def diameter_requirement(text):
@@ -348,10 +369,21 @@ def _scalar_candidate(target, rec, kind, decision):
 
 def plan_transfer(form, report, *, quality_decision=None):
     """Collect every decision before allowing the writer to touch a copied cell."""
+    from .parser import balloon_number
     from .workbook import DraftPlan, inspection_fields
 
     from .quality import document_checks
     issues, warnings, common = document_checks(form, report, quality_decision)
+    annotations = getattr(report, "annotations", ())
+    # The legacy inventory and writer require literal #BUB_<digits> labels.
+    # Hold alternate spellings before planning any writes so they cannot hide
+    # duplicate evidence for a canonical label.
+    if any(
+        (number := balloon_number(annotation.balloon_label)) is not None
+        and annotation.balloon_label != f"#BUB_{number}"
+        for annotation in annotations
+    ):
+        issues.append("LEGACY_BALLOON_LABEL_UNSUPPORTED: alternate balloon labels require the evidence package workflow.")
     mappings = resolve_instance_mappings(form, report, getattr(quality_decision, "instance_mappings", ()))
     policy_test_only = quality_decision is not None and quality_decision.purpose == "test-only"
     test_only = policy_test_only or getattr(form, "test_only", False)
@@ -390,7 +422,6 @@ def plan_transfer(form, report, *, quality_decision=None):
         group_refs[report.records[index].dim_no].append(index + 1)
     elements = Counter((r.dim_no, r.element_no, _normalized_characteristic(r.characteristic))
                        for r in report.records if r.element_no)
-    annotations = getattr(report, "annotations", ())
     annotation_inventory = inventory_annotations(annotations)
     group_passes = resolve_group_passes(form, report, blocked_parents=mappings.errors)
     target_key_counts = Counter(target.char_no for target in form.targets)
@@ -761,10 +792,60 @@ def plan_transfer(form, report, *, quality_decision=None):
                      tuple(unmatched + issues + warnings + notes), highlights=tuple(sorted(highlights)))
 
 
-def transfer(form3_path, pdf_path, output_path, *, quality_decision=None):
+def transfer_package(form3_path, report_paths, output_path, *, options: "TransferOptions | None" = None) -> PacketOutcome:
+    """Plan and save a reporting-group draft from the selected report package."""
+    from .packet import plan_packet
+    from .packet_models import TransferOptions
+    from .packet_writer import load_package_report, packet_coverage, write_packet
+    from .workbook import read_form3
+
+    form3_path, output_path = Path(form3_path), Path(output_path)
+    if isinstance(report_paths, (str, Path)):
+        report_paths = (report_paths,)
+    paths = tuple(map(Path, report_paths))
+    if not paths:
+        raise ValueError("Select at least one input report")
+    if any(output_path.resolve() == path.resolve() for path in (form3_path, *paths)):
+        raise ValueError("Output must be a new file, distinct from every input")
+    if lexists(output_path):
+        raise FileExistsError(f"Output already exists: {output_path}")
+    options = TransferOptions() if options is None else options
+    if type(options) is not TransferOptions:
+        raise ValueError("Package transfer requires TransferOptions")
+    form = read_form3(form3_path, reporting_groups=True)
+    reports = tuple(load_package_report(path, options) for path in paths)
+    packet = plan_packet(form, reports, options)
+    saved = write_packet(form3_path, paths, packet, output_path,
+                         _report_digests=tuple(report.sha256 for report in reports))
+    counts = packet.coverage
+    written = [decision for decision in packet.decisions if decision.rendered_value is not None and not packet.blocked]
+    return PacketOutcome(
+        output_path=saved,
+        blocked=packet.blocked,
+        messages=packet.issues + packet.warnings,
+        test_only=form.test_only or options.test_only,
+        coverage=packet_coverage(packet),
+        review_count=counts.unresolved_targets + counts.source_absent_targets,
+        transferred=counts.transferred_targets + counts.partial_targets,
+        kept_existing=counts.existing_targets,
+        out_of_tolerance=sum("OUT_OF_TOLERANCE" in decision.validation_flags for decision in written),
+        unmatched_source_count=counts.orphan_sources,
+        validation_review_count=sum(
+            any(flag != "WITHIN_LIMITS" for flag in decision.validation_flags) for decision in written
+        ),
+        target_outcomes=packet.decisions,
+    )
+
+
+def transfer(form3_path, pdf_path, output_path, *, quality_decision=None, options=None):
     """Normal entry point: both clients and all journey tests call this service."""
     from .parser import parse_cmm
     from .workbook import read_form3, write_draft
+
+    if options is not None or isinstance(pdf_path, (list, tuple)):
+        if quality_decision is not None:
+            raise ValueError("Legacy quality_decision cannot be combined with package transfer options")
+        return transfer_package(form3_path, pdf_path, output_path, options=options)
 
     form3_path, pdf_path, output_path = map(Path, (form3_path, pdf_path, output_path))
     for source in (form3_path, pdf_path):

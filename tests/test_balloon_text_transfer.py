@@ -165,7 +165,11 @@ def test_full_coverage_is_visible_in_cli_desktop_and_saved_workbook(tmp_path):
     with closing(load_workbook(output)) as book:
         assert "INCOMPLETE" in book["CMM Review"]["A6"].value
         assert book["CMM Review"]["A7"].value.startswith("Coverage INCOMPLETE")
-    completed = subprocess.run([sys.executable, "-m", "am_cmm", "transfer", "--form3", str(source), "--report", str(pdf), "--output", str(tmp_path / "cli.xlsx")], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
+    completed = subprocess.run(
+        [sys.executable, "-m", "am_cmm", "transfer", "--legacy-strict", "--form3", str(source),
+         "--report", str(pdf), "--output", str(tmp_path / "cli.xlsx")],
+        capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1],
+    )
     assert completed.returncode == 0, completed.stderr
     assert "INCOMPLETE" in completed.stdout and "source" in completed.stdout
     assert completed.stdout.splitlines()[0] == "Transfer coverage: INCOMPLETE"

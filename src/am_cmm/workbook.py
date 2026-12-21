@@ -14,9 +14,13 @@ import posixpath
 import re
 import struct
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 from xml.dom import Node, minidom
 from xml.parsers.expat import ExpatError
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+
+if TYPE_CHECKING:
+    from .packet_writer import PacketWriteProof
 
 
 _MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
@@ -83,6 +87,11 @@ _REVIEW_HEADERS = (
     'FAIR requirement', 'Candidate targets',
     'Source kind', 'Source annotation', 'Balloon label', 'Tooling destination',
     'Instance mapping', 'Mapping parent', 'Mapping reference', 'Group verdict', 'Group targets',
+    'Article', 'Source serial', 'Source ID', 'Source role', 'Transform', 'Component value', 'Target disposition',
+    'Source disposition', 'Source crop/location', 'Source characteristic', 'Source nominal',
+    'Source upper tolerance', 'Source lower tolerance', 'Source raw text', 'Selected targets',
+    'Raw char no.', 'Characteristic evidence', 'Requirement evidence', 'Existing tooling',
+    'Proposed tooling', 'Tooling written', 'Target validation',
 )
 
 
@@ -109,6 +118,10 @@ class Target:
     issue: str = ''
     requirement_evidence: str = ''
     inspection_cells: tuple[InspectionCell, ...] = ()
+    raw_char_no: str = ''
+    characteristic_evidence: str = ''
+    shared_tooling: bool = False
+    shared_results: bool = False
 
 
 def inspection_fields(target):
@@ -127,6 +140,7 @@ class Form3:
     warnings: tuple[str, ...]
     sha256: str
     test_only: bool = False
+    reporting_groups: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +152,7 @@ class DraftPlan:
     metadata: dict[str, str]
     messages: tuple[str, ...]
     highlights: tuple[str, ...] = ()
+    packet_proof: "PacketWriteProof | None" = None
 
 
 def _elements(parent, local=None):
@@ -761,8 +776,9 @@ def _find_header(sheets):
     return complete[0], ''
 
 
-def _targets(package, sheet, header, columns):
+def _targets(package, sheet, header, columns, *, reporting_groups=False):
     targets, issues = [], []
+    characteristic_rows = []
     seen_char_cells = set()
     char_column = columns['char']
     formula_char_cells = set()
@@ -780,15 +796,21 @@ def _targets(package, sheet, header, columns):
                 header_ranges[_address(point)] = bounds
     neighboring_fields = {
         role: [bounds for field, bounds in header_ranges.items() if field != role]
-        for role in ('results', 'tooling')
+        for role in ('char', 'results', 'tooling')
     }
+    parent = None
+    previous_row = header
     for row in sorted(sheet.rows):
         if row <= header:
             continue
+        if row != previous_row + 1:
+            parent = None
+        previous_row = row
         ranges = {role: sheet.bounds((row, col)) for role, col in columns.items()}
         points = {role: bounds.corner for role, bounds in ranges.items()}
         char_cell = points['char']
         if char_cell in header_cells or char_cell in seen_char_cells:
+            parent = None
             continue
         has_formula = _first(sheet.cells.get(char_cell), 'f') is not None
         if has_formula or any(area.covers(char_cell) for area in sheet.formula_ranges):
@@ -797,6 +819,7 @@ def _targets(package, sheet, header, columns):
         else:
             char = sheet.value(char_cell)
         if char is None or not str(char).strip():
+            parent = None
             continue
         seen_char_cells.add(char_cell)
         raw_code = str(char).strip()
@@ -812,6 +835,28 @@ def _targets(package, sheet, header, columns):
                          'characteristic formatting could conceal a suffix or duplicate key')
             issues.append(key_issue)
             issues_for_row.append(key_issue)
+        spanning_char = ranges['char'].corner[0] != ranges['char'].end[0]
+        char_crosses_field = reporting_groups and any(
+            ranges['char'].shares_column(field) for field in neighboring_fields['char']
+        )
+        verified_group_label = (reporting_groups and not issues_for_row and not spanning_char and not char_crosses_field
+                                and char_cell not in formula_char_cells and type(char) in {str, int, Decimal})
+        raw_char_no = (_text(_first(sheet.cells[char_cell], 'v')) if numeric else str(char)) if reporting_groups else ''
+        characteristic_evidence = ''
+        if reporting_groups:
+            characteristic_evidence = f'FAIR_CHAR_NO_SOURCE: {sheet.name}!{_address(char_cell)} raw {raw_char_no!r}'
+        if verified_group_label and code and _CHAR_NO.fullmatch(code):
+            parent_code = code[:-1] if code[-1].isalpha() else code
+            if parent is None or parent[0] != parent_code:
+                parent = parent_code, char_cell
+        elif verified_group_label and parent and re.fullmatch(r'[A-Z]', code):
+            parent_code, parent_cell = parent
+            code = parent_code + code
+            characteristic_evidence += (
+                f'; FAIR_SUFFIX_PARENT: {sheet.name}!{_address(parent_cell)} established {parent_code!r}; resolved {code!r}'
+            )
+        else:
+            parent = None
         if not code:
             code = f'{raw_code} (display unverified)'
             issues.append(
@@ -821,11 +866,13 @@ def _targets(package, sheet, header, columns):
         elif type(char) not in {str, int, Decimal} or not _CHAR_NO.fullmatch(code):
             code = raw_code
             issues_for_row.append('UNSUPPORTED_CHAR_NO: unable to verify the characteristic label')
-        if any(ranges[role].corner[0] != ranges[role].end[0] for role in ('char', 'type', 'requirement')):
+        if spanning_char or (not reporting_groups and any(
+                ranges[role].corner[0] != ranges[role].end[0] for role in ('type', 'requirement'))):
             issues_for_row.append('AMBIGUOUS_FORM3_ROW: characteristic fields span multiple rows')
-        if len(set(points.values())) != len(points) or any(point in header_cells for point in points.values()):
+        if (char_crosses_field or len(set(points.values())) != len(points)
+                or any(point in header_cells for point in points.values())):
             issues_for_row.append('AMBIGUOUS_FORM3_ROW: overlapping characteristic fields or headings')
-        if any(ranges[role].shares_column(field) for role, fields in neighboring_fields.items() for field in fields):
+        if any(ranges[role].shares_column(field) for role in ('results', 'tooling') for field in neighboring_fields[role]):
             issues_for_row.append('AMBIGUOUS_FORM3_ROW: a Result or Tooling merge crosses another numbered field')
         if any(area.covers(points[role]) for area in sheet.formula_ranges for role in ('results', 'tooling')):
             issues_for_row.append('FORMULA_DESTINATION: an existing formula controls a destination')
@@ -858,36 +905,60 @@ def _targets(package, sheet, header, columns):
                     )
         type_label = str(sheet.value(points['type']) or '')
         requirement, requirement_evidence, requirement_issue = _requirement(package, sheet, points['requirement'], type_label)
+        if reporting_groups and points['type'][0] != row:
+            characteristic_evidence += f'; FAIR_TYPE_INHERITED: {sheet.name}!{_address(points["type"])} raw {type_label!r}'
+        if reporting_groups and points['requirement'][0] != row:
+            requirement_evidence += f'; FAIR_REQUIREMENT_INHERITED: {sheet.name}!{_address(points["requirement"])}'
         if requirement_issue:
             issues_for_row.append(requirement_issue)
         targets.append(Target(
             code, type_label, requirement,
             _address(points['results']), _address(points['tooling']), result, result is not None,
             '' if tooling is None else str(tooling), tooling is not None, ' | '.join(issues_for_row), requirement_evidence,
+            raw_char_no=raw_char_no, characteristic_evidence=characteristic_evidence,
         ))
+        characteristic_rows.append(row)
     for point in sorted(formula_char_cells):
         issues.append(
             f'UNVERIFIED_CHAR_NO_FORMULA: {sheet.name}!{_address(point)} '
             'has a formula-based Char No. that could conceal a duplicate key'
         )
-    for key, values in (
-        ('DUPLICATE_CHAR_NO', (target.char_no for target in targets if _CHAR_NO.fullmatch(target.char_no))),
-        ('SHARED_RESULTS_DESTINATION', (target.results_cell for target in targets)),
-    ):
-        duplicates = [value for value, count in Counter(values).items() if count > 1]
-        if duplicates:
-            issues.append(f'{key}: {", ".join(duplicates)}')
+    char_counts = Counter(target.char_no for target in targets if _CHAR_NO.fullmatch(target.char_no))
+    duplicates = [value for value, count in char_counts.items() if count > 1]
+    if duplicates:
+        issues.append(f'DUPLICATE_CHAR_NO: {", ".join(duplicates)}')
+    result_counts = Counter(target.results_cell for target in targets)
+    shared_results = [value for value, count in result_counts.items() if count > 1]
+    if shared_results and not reporting_groups:
+        issues.append(f'SHARED_RESULTS_DESTINATION: {", ".join(shared_results)}')
     tooling_counts = Counter(target.tooling_cell for target in targets)
     overlaps = sorted(set(tooling_counts).intersection(target.results_cell for target in targets))
     if overlaps:
         issues.append(f'OVERLAPPING_RESULTS_TOOLING: {", ".join(overlaps)}')
-    targets = [replace(target, issue=target.issue or 'SHARED_TOOLING_DESTINATION: multiple characteristics share Tooling')
-               if tooling_counts[target.tooling_cell] > 1 else target for target in targets]
-    return _optional_inspection_fields(package, sheet, header, columns, targets), issues
+    if reporting_groups:
+        merged_heights = {_address(area.corner): area.end[0] - area.corner[0] + 1
+                          for area in sheet.merges if area.corner[0] != area.end[0]}
+        for index, target in enumerate(targets):
+            shared_tooling = tooling_counts[target.tooling_cell] > 1
+            shared_result = result_counts[target.results_cell] > 1
+            holds = [target.issue] if target.issue else []
+            if shared_result:
+                holds.append('SHARED_RESULTS_DESTINATION: multiple characteristics share a Result')
+            for role, cell, owners in (('Result', target.results_cell, result_counts),
+                                       ('Tooling', target.tooling_cell, tooling_counts)):
+                if owners[cell] < merged_heights.get(cell, 1):
+                    holds.append(f'UNOWNED_MERGED_DESTINATION: {role} at {cell} spans a row without a characteristic')
+            targets[index] = replace(target, issue=' | '.join(holds), shared_tooling=shared_tooling,
+                                     shared_results=shared_result)
+    else:
+        targets = [replace(target, issue=target.issue or 'SHARED_TOOLING_DESTINATION: multiple characteristics share Tooling')
+                   if tooling_counts[target.tooling_cell] > 1 else target for target in targets]
+    rows = characteristic_rows if reporting_groups else (_coordinate(target.results_cell)[0] for target in targets)
+    return _optional_inspection_fields(package, sheet, header, targets, rows), issues
 
 
 
-def _optional_inspection_fields(package, sheet, header, columns, targets):
+def _optional_inspection_fields(package, sheet, header, targets, rows):
     """Auxiliary fields never establish or invalidate the core Form 3 layout."""
     headings = defaultdict(list)
     boundaries, numbered_fields = [], []
@@ -916,8 +987,7 @@ def _optional_inspection_fields(package, sheet, header, columns, targets):
                for other_number, other in numbered_fields if other != area):
             heading_issues[role] = f'INSPECTION_DESTINATION_UNVERIFIED: {role} heading is outside verified numbered inspection order'
     fields = []
-    for target in targets:
-        row = _coordinate(target.results_cell)[0]
+    for target, row in zip(targets, rows, strict=True):
         optional = []
         for role in ('nonconformance', 'comments'):
             choices = headings[role]
@@ -950,13 +1020,13 @@ def _optional_inspection_fields(package, sheet, header, columns, targets):
         for field in target.inspection_cells)) for target in fields)
 
 
-def _discover(package, digest):
+def _discover(package, digest, *, reporting_groups=False):
     test_only = any(_is_review(sheet) and sheet.value((1, 1)) == _TEST_REVIEW_TITLE
                     for sheet in package.sheets.values())
     sheets = [sheet for sheet in package.sheets.values() if not _is_review(sheet)]
     header, heading_issue = _find_header(sheets)
     if header is None:
-        return Form3('', '', (), {}, '', (heading_issue,), (), digest, test_only)
+        return Form3('', '', (), {}, '', (heading_issue,), (), digest, test_only, reporting_groups)
     sheet, row, columns = header
     for column in columns.values():
         point = sheet.bounds((row, column)).corner
@@ -968,11 +1038,11 @@ def _discover(package, digest):
                 or _conditional_display_issue(package, sheet, point)):
             issue = (f'UNVERIFIED_FORM3_HEADINGS: {sheet.name}!{_address(point)} '
                      'display/formula provenance cannot establish one verified destination layout')
-            return Form3(sheet.name, '', (), {}, '', (issue,), (), digest, test_only)
+            return Form3(sheet.name, '', (), {}, '', (issue,), (), digest, test_only, reporting_groups)
     identities, units, issues = _read_metadata(package, sheet, row)
-    targets, destination_issues = _targets(package, sheet, row, columns)
+    targets, destination_issues = _targets(package, sheet, row, columns, reporting_groups=reporting_groups)
     return Form3(sheet.name, '' if destination_issues else sheet.path, targets, identities, units,
-                 tuple(issues + destination_issues), (), digest, test_only)
+                 tuple(issues + destination_issues), (), digest, test_only, reporting_groups)
 
 
 def _source_bytes(path):
@@ -984,12 +1054,12 @@ def _source_bytes(path):
         raise ValueError(f'Cannot read XLSX workbook {path.name}: {exc.strerror}') from exc
 
 
-def read_form3(path: Path) -> Form3:
-    """Read the source package without recalculating it or writing to disk."""
+def read_form3(path: Path, *, reporting_groups=False) -> Form3:
+    """Read the source package, with optional reporting-group inventories."""
     source = _source_bytes(Path(path))
     try:
         with ZipFile(BytesIO(source)) as archive:
-            return _discover(_Package(archive), sha256(source).hexdigest())
+            return _discover(_Package(archive), sha256(source).hexdigest(), reporting_groups=reporting_groups)
     except (BadZipFile, NotImplementedError, RuntimeError) as exc:
         raise ValueError('Unreadable or unsupported XLSX package, including encrypted workbooks') from exc
 
@@ -1353,7 +1423,9 @@ def _review_xml(plan, source_name):
     worksheet.setAttributeNS(_XMLNS, 'xmlns', _MAIN)
     cols = _add(worksheet, 'cols')
     for index, width in enumerate((24, 12, 32, 18, 60, 30, 12, 12, 14, 14, 18, 14, 52, 18, 28, 20, 12, 14, 24,
-                                   18, 18, 18, 12, 12, 18, 18, 48, 36, 20, 16, 16, 32, 18, 16, 40, 18, 36), 1):
+                                   18, 18, 18, 12, 12, 18, 18, 48, 36, 20, 16, 16, 32, 18, 16, 40, 18, 36,
+                                   16, 16, 32, 16, 14, 18, 20, 20, 26, 22, 16, 16, 16, 45, 32, 16, 36,
+                                   36, 22, 22, 22, 52), 1):
         col = _add(cols, 'col')
         col.setAttribute('min', str(index))
         col.setAttribute('max', str(index))
@@ -1363,7 +1435,8 @@ def _review_xml(plan, source_name):
     metadata = plan.metadata
     source_rows = [
         (_TEST_REVIEW_TITLE if metadata.get('test_only') == 'true' else _REVIEW_TITLE,),
-        (f'Source PDF — {metadata.get("report", "")} | SHA-256 {metadata.get("report_sha256", "")}',),
+        ((f'Source PDFs — {metadata["packet_reports"]}' if 'packet_reports' in metadata else
+          f'Source PDF — {metadata.get("report", "")} | SHA-256 {metadata.get("report_sha256", "")}'),),
         (f'Source workbook — {source_name} | SHA-256 {metadata.get("workbook_sha256", "")}',),
         (f'Rule — {metadata.get("rule", "")}',),
         (f'Identity — {metadata.get("identity", "")}',),
@@ -1376,6 +1449,11 @@ def _review_xml(plan, source_name):
          (('TEST ONLY — input-bound assumptions; A&M Quality confirmation is PENDING.',)
           if metadata.get('test_only') == 'true' else ())), _REVIEW_HEADERS,
     ]
+    if 'packet_coverage' in metadata:
+        coverage = metadata['packet_coverage']
+        if metadata.get('test_only') == 'true':
+            coverage += ' | TEST ONLY — A&M Quality confirmation pending.'
+        source_rows[6] = (coverage,)
     audit = list(plan.review_rows)
     existing_messages = {str(entry.get('Reason', '')) for entry in audit}
     audit.extend({'Status': 'NOTE', 'Reason': message} for message in plan.messages if message not in existing_messages)
@@ -1467,13 +1545,26 @@ def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
     expected = plan.metadata.get('workbook_sha256')
     if expected and expected != digest:
         raise ValueError('Workbook changed during transfer; no draft was published')
-    plan = replace(plan, metadata={**plan.metadata, 'workbook_sha256': digest})
+    packet = plan.packet_proof is not None
+    if packet:
+        from .packet_writer import PacketWriteProof, validate_packet_inputs, validate_packet_proof
+
+        if type(plan.packet_proof) is not PacketWriteProof:
+            raise ValueError('Invalid packet write proof')
+    elif ('packet_version' in plan.metadata
+          or any('Source ID' in row or 'Target disposition' in row for row in plan.review_rows)):
+        raise ValueError('Missing packet write proof')
+    else:
+        plan = replace(plan, metadata={**plan.metadata, 'workbook_sha256': digest})
     temporary = None
     try:
         with ZipFile(BytesIO(source)) as original:
             package = _Package(original)
-            form = _discover(package, digest)
-            _validate_writes(plan, form)
+            form = _discover(package, digest, reporting_groups=packet)
+            if packet:
+                plan = validate_packet_proof(plan, form)
+            else:
+                _validate_writes(plan, form)
             review_name, review_path = _append_review(package)
             changes = {
                 _WORKBOOK: _serialize(package.workbook),
@@ -1500,6 +1591,8 @@ def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
         _reopen(temporary, review_name, plan)
         if sha256(_source_bytes(input_path)).hexdigest() != digest:
             raise ValueError('Workbook changed during transfer; no draft was published')
+        if packet:
+            validate_packet_inputs(plan.packet_proof, output_path)
         # Publishing a hard link is atomic and refuses to replace a racing destination.
         try:
             os.link(temporary, output_path)
