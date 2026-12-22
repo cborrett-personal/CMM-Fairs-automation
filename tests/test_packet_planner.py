@@ -274,6 +274,54 @@ def test_manual_pass_quantity_and_approved_scope_require_suitable_targets():
     assert dict(plan(workbook, no_quantity, manual_group_scopes=(scope,)).writes)["G18"] == "CONFORMS"
 
 
+@pytest.mark.parametrize(("quantity", "passes"), [
+    ("3-OFF", True), ("3 - OFF", True), ("3.3-OFF", False), ("3,3-OFF", False),
+    ("-3-OFF", False), ("− 3-OFF", False),
+])
+def test_thread_pass_quantity_accepts_hyphenated_positive_integer(quantity, passes):
+    workbook = form(target("2", 17, "Thread", f"M3 × 0.5 ({quantity})"))
+    source = report(annotations=(annotation(2, "PASS X3"),))
+    scope = ManualGroupScope(manual_ref(source, 1, role="pass"), ("2",))
+    result = plan(workbook, source, manual_group_scopes=(scope,))
+    assert dict(result.writes) == ({"G17": "CONFORMS", "J17": "Thread Gauge"} if passes else {})
+
+
+def test_manual_chamfer_without_angle_unit_stays_candidate_until_explicitly_bound():
+    workbook = form(target("1", 17), target("2", 18, "Chamfer"), target("3", 19))
+    token = "0.47 X45"
+    source = report("setup A", reading("1", 3), reading("3", 12), annotations=(annotation(8, token),))
+    pending = plan(workbook, source)
+    assert "G18" not in dict(pending.writes)
+    assert pending.sources[-1].candidate_targets == ("2",)
+    assert pending.decisions[1].disposition == "unresolved"
+    approved = plan(workbook, source, bindings=(TargetBinding("2", (manual_ref(source, 1),)),))
+    assert dict(approved.writes)["G18"] == token
+    assert "J18" not in dict(approved.writes)
+    assert "MANUAL_ANGLE_UNIT_NOT_PRINTED" in approved.decisions[1].validation_flags
+    assert approved.decisions[1].selections[0].raw_token == token
+
+
+@pytest.mark.parametrize("token", [
+    "0.47 X", "X45", "0.47 X45 DEV", "−0.47 X45", "0.47 X-45",
+    "0 X45", "1 X0", "1 X180", "1 X999", "0.000 X45°", "1 X180.000°",
+])
+def test_manual_chamfer_rejects_incomplete_wrong_and_out_of_range_compounds(token):
+    workbook = form(target("2", 17, "Chamfer"))
+    source = report(annotations=(annotation(8, token, "#BUB_2"),))
+    result = plan(workbook, source)
+    assert "G17" not in dict(result.writes)
+    assert result.sources[-1].raw_text == token
+
+
+@pytest.mark.parametrize(("token", "unprinted_unit"), [(".0001 X.0001", True), ("+1 mm × +179.999°", False)])
+def test_manual_chamfer_keeps_valid_boundary_values_and_printed_spelling(token, unprinted_unit):
+    workbook = form(target("2", 17, "Chamfer"))
+    source = report(annotations=(annotation(8, token, "#BUB_2"),))
+    result = plan(workbook, source)
+    assert dict(result.writes)["G17"] == token
+    assert ("MANUAL_ANGLE_UNIT_NOT_PRINTED" in result.decisions[0].validation_flags) == unprinted_unit
+
+
 def test_explicit_unable_interval_never_expands_backwards_and_does_not_supply_tool():
     workbook = form(*(target(str(key), row, "Radius") for row, key in enumerate((7, 8, 9, 10, 11), 17)))
     source = report(annotations=(annotation(2, "UNABLE TO CHECK BUB 8–10", "BUB_7"),))
@@ -505,6 +553,37 @@ def test_generic_profile_control_binding_still_rejects_magnitude():
     source = report("setup A", reading("1", 1, "-0.02480", "Distance"))
     binding = TargetBinding("1", (machine_ref(source, 1, role="control", transform="magnitude"),))
     assert plan(workbook, source, bindings=(binding,)).blocked
+
+
+@pytest.mark.parametrize(("source_kind", "column", "target_kind", "transform", "details"), [
+    ("Distance", "Error", "Profile", "identity", {}),
+    ("Distance", "Deviation", "Profile", "identity", {}),
+    ("Distance", "Actual", "Profile", "magnitude", {}),
+    ("Distance", "Actual", "Profile", "identity", {"detail_axis": "Y", "detail_actual": "1.20"}),
+    ("Position X", "Actual", "Profile", "identity", {}),
+    ("Distance", "Actual", "Distance", "identity", {}),
+])
+def test_profile_points_binding_requires_signed_scalar_distance_actual_and_profile_target(
+    source_kind, column, target_kind, transform, details,
+):
+    workbook = form(target("1", 17, target_kind))
+    source = report("setup A", reading("1", 1, "-0.02480", source_kind, error="0.002", **details))
+    binding = TargetBinding("1", (machine_ref(source, 1, column, role="profile_points", transform=transform),))
+    result = plan(workbook, source, bindings=(binding,))
+    assert result.blocked and not result.writes
+
+
+@pytest.mark.parametrize("transform", ["supplement", "radius_difference", "180 - source"])
+def test_unknown_arithmetic_transform_is_rejected(transform):
+    source = report("setup A", reading("1", 1))
+    with pytest.raises(ValueError, match="Unsupported transform"):
+        machine_ref(source, 1, transform=transform)
+
+
+def test_manual_selector_still_requires_identity_transform():
+    source = report(annotations=(annotation(2, "1.40"),))
+    with pytest.raises(ValueError, match="preserve their printed tokens"):
+        manual_ref(source, 1, transform="unresolved")
 
 
 def test_depth_component_can_be_copied_when_diameter_is_unsourced():

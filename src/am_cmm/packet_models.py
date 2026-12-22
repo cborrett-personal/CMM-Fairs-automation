@@ -1,6 +1,6 @@
 """Scoped decisions and immutable output from the report package planner."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import json
 import re
@@ -52,6 +52,23 @@ class ReportArticle:
 
 
 @dataclass(frozen=True)
+class RasterEvidence:
+    report_sha256: str
+    transcription_path: str
+    transcription_sha256: str
+    reference: str
+
+    def __post_init__(self):
+        _fingerprint(self.report_sha256)
+        _fingerprint(self.transcription_sha256)
+        path = _string(self.transcription_path, "Transcription path")
+        if "\0" in path:
+            raise ValueError("Invalid transcription path")
+        object.__setattr__(self, "transcription_path", path)
+        object.__setattr__(self, "reference", _string(self.reference, "Raster evidence reference"))
+
+
+@dataclass(frozen=True)
 class ControlColumn:
     target_key: str
     column: str
@@ -70,6 +87,7 @@ class SourceRef:
     column: str
     role: str = "auto"
     transform: str = "identity"
+    source_component: str = ""
 
     def __post_init__(self):
         _fingerprint(self.report_sha256)
@@ -77,16 +95,20 @@ class SourceRef:
             raise ValueError("Source kind must be machine or manual")
         if type(self.source_index) is not int or self.source_index < 1:
             raise ValueError("Source indexes start at one")
-        allowed = ("Actual", "Deviation", "Error", "control") if self.kind == "machine" else ("annotation",)
+        allowed = ("Actual", "Deviation", "Error", "control", "MEAS") if self.kind == "machine" else ("annotation",)
         if self.column not in allowed:
             raise ValueError("Unsupported source column for this kind")
         if self.role not in ("auto", "scalar", "control", "diameter", "depth", "length", "angle",
-                             "profile_offset", "value", "pass", "unable", "note"):
+                             "profile_offset", "profile_points", "value", "pass", "unable", "note"):
             raise ValueError("Unsupported source role")
-        if self.transform not in ("identity", "magnitude"):
+        if self.transform not in ("identity", "magnitude", "unresolved"):
             raise ValueError("Unsupported transform")
         if self.kind == "manual" and self.transform != "identity":
             raise ValueError("Manual annotations preserve their printed tokens")
+        component = _string(self.source_component, "Source component", optional=True).upper()
+        if component and self.kind != "machine":
+            raise ValueError("Only a machine selector can identify a source component")
+        object.__setattr__(self, "source_component", component)
 
 
 @dataclass(frozen=True)
@@ -94,10 +116,15 @@ class TargetBinding:
     target_key: str
     sources: tuple[SourceRef, ...]
     reuse_group: str = ""
+    proposal_note: str = ""
+    component_layout: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "target_key", _target_key(self.target_key))
         object.__setattr__(self, "reuse_group", _string(self.reuse_group, "Reuse group", optional=True))
+        object.__setattr__(self, "proposal_note", _string(self.proposal_note, "Proposal note", optional=True))
+        if type(self.component_layout) is not bool:
+            raise ValueError("component_layout must be an explicit boolean")
         _tuple_of(self.sources, SourceRef, "Binding sources")
         if not self.sources:
             raise ValueError("A target binding needs an explicit source selector")
@@ -137,6 +164,7 @@ class TransferOptions:
     test_only: bool = False
     workbook_sha256: str = ""
     report_sha256s: tuple[str, ...] = ()
+    raster_evidence: tuple[RasterEvidence, ...] = ()
 
     def __post_init__(self):
         for label in ("pairing_confirmed", "reporting_slots", "scalar_magnitude", "test_only"):
@@ -152,6 +180,7 @@ class TransferOptions:
             ("bindings", TargetBinding, "target_key"),
             ("proposed_bindings", TargetBinding, "target_key"),
             ("manual_group_scopes", ManualGroupScope, "source"),
+            ("raster_evidence", RasterEvidence, "report_sha256"),
         ):
             values = getattr(self, label)
             _tuple_of(values, kind, label)
@@ -174,6 +203,10 @@ class TransferOptions:
             _fingerprint(value)
         _unique(self.report_sha256s, "report fingerprint")
 
+    @property
+    def draft_test_only(self) -> bool:
+        return self.test_only or bool(self.raster_evidence)
+
     @classmethod
     def from_dict(cls, data):
         """Decode the JSON representation, including nested source selectors."""
@@ -185,8 +218,11 @@ class TransferOptions:
                 raise ValueError("Transfer option collections must be JSON arrays")
             return tuple(convert(item) for item in value)
 
-        def binding(target_key, sources, reuse_group=""):
-            return TargetBinding(target_key, members(sources, lambda ref: SourceRef(**ref)), reuse_group)
+        def binding(target_key, sources, reuse_group="", proposal_note="", component_layout=False):
+            return TargetBinding(
+                target_key, members(sources, lambda ref: SourceRef(**ref)), reuse_group, proposal_note,
+                component_layout,
+            )
 
         def scope(source, target_keys):
             return ManualGroupScope(SourceRef(**source), members(target_keys, lambda key: key))
@@ -198,6 +234,7 @@ class TransferOptions:
             "proposed_bindings": lambda value: binding(**value),
             "manual_group_scopes": lambda value: scope(**value),
             "report_sha256s": lambda value: value,
+            "raster_evidence": lambda value: RasterEvidence(**value),
         }
         try:
             return cls(**{
@@ -213,8 +250,13 @@ def load_transfer_options(path: Path) -> TransferOptions:
         _unique(tuple(key for key, _ in pairs), "JSON field")
         return dict(pairs)
 
-    return TransferOptions.from_dict(json.loads(Path(path).read_text(encoding="utf-8"),
-                                                object_pairs_hook=unique_fields))
+    path = Path(path).absolute()
+    options = TransferOptions.from_dict(json.loads(path.read_text(encoding="utf-8"),
+                                                  object_pairs_hook=unique_fields))
+    return replace(options, raster_evidence=tuple(
+        replace(entry, transcription_path=str(path.parent / entry.transcription_path))
+        for entry in options.raster_evidence
+    ))
 
 
 @dataclass(frozen=True)
@@ -273,6 +315,14 @@ class SourceEvidence:
     disposition: str = ""
     actual_column: str = ""
     association_evidence: str = ""
+    source_bbox: tuple[float, float, float, float] | None = None
+    source_crop: str = ""
+    component: str = ""
+    source_unit: str = ""
+    source_verified: bool | None = None
+    extraction_flags: tuple[str, ...] = ()
+    mapping_proposals: tuple[str, ...] = ()
+    source_review_reference: str = ""
 
 
 @dataclass(frozen=True)

@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
+import json
 import re
 
 from .models import Measurement, ParsedReport, ReportAnnotation
@@ -19,9 +20,15 @@ _HASH = re.compile(r"[0-9a-f]{64}")
 _CELL = re.compile(r"[A-Z]{1,3}[1-9][0-9]*")
 _BASELINE_UNITS_OMISSION = re.compile(r"PDF page [1-9][0-9]*: missing explicit report units\.")
 _INVALID_UNITS_FIELD = re.compile(r"PDF page [1-9][0-9]*(?:, line [0-9]+)?: (?:invalid|conflicting) units\b", re.IGNORECASE)
-_NUMBER = r"[+\-−]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_UNSIGNED_NUMBER = r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_NUMBER = r"[+\-−]?" + _UNSIGNED_NUMBER
 _DECIMAL = re.compile(_NUMBER)
 _PASS = re.compile(r"PASS(?:\s*[X×]\s*([1-9][0-9]*))?", re.IGNORECASE)
+_QUANTITY_SUFFIX = r"\s*(?:-\s*)?(?:OFF|PLCS?|PLACES)\b"
+_CHAMFER_TEXT = re.compile(
+    rf"\+?(?P<length>{_UNSIGNED_NUMBER})\s*(?:mm)?\s*[X×]\s*"
+    rf"\+?(?P<angle>{_UNSIGNED_NUMBER})\s*(?P<unit>°)?", re.IGNORECASE,
+)
 _UNABLE = re.compile(
     r"UNABLE(?: TO MEASURE| TO CHECK(?:\s+(?:#?BUB[\s_]+)?([0-9]+)"
     r"(?:\s*[-–—]\s*(?:#?BUB[\s_]+)?([0-9]+))?)?)?", re.IGNORECASE,
@@ -38,6 +45,21 @@ _ALIASES = {
     "notes": "note", "dia/depth": "diameter/depth",
     "pitch circle diameter": "pcd", "formula calculation": "formula",
 }
+_MEAS_CONTROLS = {
+    "TP": "position", "FL": "flatness", "RN": "roundness", "PERPENDICULARITY": "perpendicularity",
+    "PARALLELISM": "parallelism", "CYLINDRICITY": "cylindricity",
+}
+_MEAS_NATIVE_KINDS = {
+    "D": "diameter", "R": "radius", "PR": "radius", "A": "angle", "PA": "angle",
+    "X": "distance", "Y": "distance", "Z": "distance", **_MEAS_CONTROLS,
+}
+_MEAS_CONTROL_CODES = {
+    "fcperp": "perpendicularity", "fcfperp": "perpendicularity",
+    "fcpara": "parallelism", "fcfpara": "parallelism", "fcparl": "parallelism", "fcfparl": "parallelism",
+    "fccyl": "cylindricity", "fcfcyl": "cylindricity", "fccyly": "cylindricity", "fcfcyly": "cylindricity",
+}
+_MEAS_CONTROL_KINDS = set(_MEAS_CONTROLS.values()) | _CONTROLS
+_MEAS_SCALAR_FEATURE = re.compile(r"(dist|distance|width)(?:[0-9]+| [a-z]?[0-9]+| [a-z])?(?: - .+)?")
 
 
 @dataclass(frozen=True)
@@ -58,6 +80,8 @@ class _Item:
 
     @property
     def parent(self):
+        if self.evidence.actual_column == "MEAS" or self.evidence.kind == "raster_block":
+            return ""
         if isinstance(self.source, Measurement):
             return self.source.dim_no if _PARENT.fullmatch(self.source.dim_no) else ""
         return balloon_number(self.source.balloon_label) or ""
@@ -69,6 +93,7 @@ class _Choice:
     meaning: str
     tooling: str | None
     partial: bool = False
+    primary_component: bool = True
 
 
 def _decimal(token):
@@ -183,6 +208,9 @@ def _package_checks(form, reports, options):
             issues.append(f"NO_REPORT_READINGS: {report.source}")
         origins = set()
         for source in (*report.records, *report.annotations):
+            if isinstance(source, ReportAnnotation) and source.reason.startswith("RASTER_"):
+                # Raster block locations and component locations use independent indexes.
+                continue
             if isinstance(source, Measurement) and source.dim_no and not _PARENT.fullmatch(source.dim_no):
                 issues.append(f"INVALID_SOURCE_DIM: {report.source} page {source.page}")
             if source.page < 1 or not source.visual_lines or any(line < 1 for line in source.visual_lines):
@@ -197,6 +225,8 @@ def _package_checks(form, reports, options):
         issues.append("NO_REPORTS: select at least one parsed report")
     if options.report_sha256s and set(options.report_sha256s) != unique.keys():
         issues.append("REPORT_FINGERPRINT_MISMATCH: options belong to a different report package")
+    if any(entry.report_sha256 not in unique for entry in options.raster_evidence):
+        issues.append("RASTER_EVIDENCE_UNKNOWN_REPORT: transcription refers to a missing input")
     article, assignments, active = _active_article(form, reports, options, issues, warnings)
     for owner, label in [(form, "FAIR"), *((r, r.source) for r in active)]:
         units = owner.units.strip().casefold()
@@ -212,29 +242,38 @@ def _package_checks(form, reports, options):
         warnings.append("PAIRING_CONFIRMED: inspector confirmed the selected workbook and report package")
     if options.reference:
         warnings.append(f"TRANSFER_OPTIONS_REFERENCE: {options.reference}")
-    if options.test_only or form.test_only:
+    if options.draft_test_only or form.test_only:
         warnings.append("TEST_ONLY: draft for testing and engineering review")
     return reports, article, assignments, issues, warnings
 
 
-def _inventory(reports, assignments):
+def _inventory(reports, assignments, options):
     items = {}
+    references = {entry.report_sha256: entry.reference for entry in options.raster_evidence}
     for order, report in enumerate(reports):
         common = (report.sha256, report.source, assignments[report.sha256])
         for index, r in enumerate(report.records, 1):
+            raster = r.actual_column == "MEAS"
             evidence = SourceEvidence(
                 *common, "machine", index, r.page, r.visual_lines, r.dim_no, r.line_no, r.element_no,
                 r.element_name, r.characteristic, r.nominal, r.upper, r.lower, r.actual, r.deviation, r.error,
                 r.axis, r.detail_axis, r.detail_nominal, r.detail_actual, r.raw_text, r.balloon_label,
                 actual_column=r.actual_column, association_evidence=r.blank_dim_context,
+                source_bbox=r.source_bbox, source_crop=r.source_crop, component=r.component,
+                source_unit=r.source_unit, source_verified=r.source_verified if raster else None,
+                extraction_flags=r.extraction_flags + (("OCR_VALUE_UNCERTAIN",) if raster and not r.source_verified else ()),
+                source_review_reference=references.get(report.sha256, "") if raster else "",
             )
             item = _Item(evidence, r, order)
             items[item.key] = item
         for index, a in enumerate(report.annotations, 1):
-            evidence = SourceEvidence(*common, "manual", index, a.page, a.visual_lines,
+            raster = a.reason.startswith("RASTER_")
+            location = json.loads(a.text) if raster and a.text else {}
+            evidence = SourceEvidence(*common, "raster_block" if raster else "manual", index, a.page, a.visual_lines,
                                       raw_text=a.text, balloon_label=a.balloon_label,
-                                      association_evidence=a.reason)
-            item = _Item(evidence, a, order, marker=bool(a.balloon_label and a.text == a.balloon_label))
+                                      association_evidence=a.reason, source_crop=location.get("crop", ""),
+                                      source_bbox=tuple(location.get("bbox_page_pt", ())) or None)
+            item = _Item(evidence, a, order, marker=raster or bool(a.balloon_label and a.text == a.balloon_label))
             items[item.key] = item
     return items
 
@@ -264,8 +303,8 @@ def _scalar_source(record, target_kind, target_axis, explicit_role):
         return "control", False
     if multisided:
         return "", False
-    if explicit_role == "profile_offset" and source == "distance" and target_kind == "profile":
-        return "profile_offset", False
+    if explicit_role in {"profile_offset", "profile_points"} and source == "distance" and target_kind == "profile":
+        return explicit_role, explicit_role == "profile_points"
     if target_kind == "diameter/depth" and source in {"diameter", "depth"}:
         return source, True
     if target_kind == "chamfer" and explicit_role == "length" and source == "distance":
@@ -279,10 +318,107 @@ def _scalar_source(record, target_kind, target_axis, explicit_role):
     return "", False
 
 
-def _machine_choice(item, target, options, mapped_column, ref):
+def _meas_feature_kind(record):
+    feature = _kind(json.loads(record.raw_text).get("feature", ""))
+    if feature in _MEAS_CONTROL_KINDS:
+        return feature
+    if match := _MEAS_SCALAR_FEATURE.fullmatch(feature):
+        return "width" if match[1] == "width" else "distance"
+    code = re.sub(r"[0-9]+$", "", feature.partition(" ")[0])
+    return _MEAS_CONTROL_CODES.get(code, "")
+
+
+def _meas_role(component, native_kind, kind, axis):
+    if not native_kind:
+        return ""
+    if component in {"X", "Y", "Z"}:
+        if axis in ("", component.lower()):
+            return {"distance": "length", "depth": "depth", "diameter/depth": "depth"}.get(kind, "")
+        return ""
+    if axis:
+        return ""
+    if component == "M" and native_kind in {"distance", "width"} and kind in {"distance", "width"}:
+        return "length"
+    if native_kind == "diameter" and kind == "diameter/depth":
+        return "diameter"
+    if native_kind == "angle" and kind == "chamfer":
+        return "angle"
+    if native_kind != kind:
+        return ""
+    if native_kind in _MEAS_CONTROL_KINDS:
+        return "control"
+    return {"diameter": "diameter", "angle": "angle"}.get(native_kind, "length")
+
+
+def _meas_choice(item, target, options, ref, *, component_layout=False):
+    record = item.source
+    if not record.source_verified:
+        return None, "OCR_VALUE_UNCERTAIN"
+    if ref is None:
+        return None, "FEATURE_MAPPING_UNVERIFIED"
+    if ref.column != "MEAS":
+        return None, "SOURCE_COLUMN_MISMATCH"
+    if ref.source_component != record.component or not ref.source_component:
+        return None, "SOURCE_COMPONENT_MISMATCH"
+    if not any(entry.report_sha256 == ref.report_sha256 for entry in options.raster_evidence):
+        return None, "RASTER_SOURCE_REVIEW_REQUIRED"
+
+    kind, axis = _family(target.type_label)
+    component = record.component
+    context = _meas_feature_kind(record)
+    native_kind = context if component == "M" else _MEAS_NATIVE_KINDS.get(component, "")
+    if component in _MEAS_CONTROLS and context and context != native_kind:
+        return None, "SOURCE_ROLE_UNVERIFIED"
+    role = _meas_role(component, native_kind, kind, axis)
+    primary = bool(role and role == ref.role)
+    if component_layout and not primary:
+        role = _meas_role(component, native_kind, native_kind, "")
+    if not role or ref.role != role:
+        return None, "SOURCE_ROLE_UNVERIFIED"
+    if record.source_unit != ("DEG" if role == "angle" else "MM"):
+        return None, "SOURCE_UNIT_UNVERIFIED"
+
+    token = record.actual
+    if (value := _decimal(token)) is None:
+        return None, "PRINTED_RESULT_MISSING_OR_UNSUPPORTED"
+    if ref.transform == "magnitude" and role not in {"length", "diameter", "depth"}:
+        return None, "SOURCE_TRANSFORM_UNSUPPORTED"
+    if value < 0 and role == "control":
+        return None, "PRINTED_RESULT_MISSING_OR_UNSUPPORTED"
+    rendered = token.lstrip("-−") if ref.transform == "magnitude" else token
+    rule = "EXPLICIT_MEAS_COMPONENT_LAYOUT" if component_layout else "EXPLICIT_MEAS_FEATURE_BINDING"
+    selection = Selection(ref, "MEAS", role, token, rendered, rule)
+    compound_flags = ("COMPOUND_REQUIREMENT_VALIDATION_PENDING",)
+    if role == "control":
+        flags = compound_flags if component_layout else _validate(target, selection)
+    else:
+        # The heading already expresses the sign of -TOL. Normalize only the
+        # comparison record so the published source evidence keeps the ink.
+        lower = _decimal(record.lower)
+        upper = _decimal(record.upper)
+        lower_token = "-" + record.lower.lstrip("+") if lower is not None and lower > 0 else record.lower
+        unsupported_sign = upper is not None and upper < 0
+        program = replace(record, lower=lower_token, upper="" if unsupported_sign else record.upper)
+        flags = compound_flags if component_layout else _validate(target, selection, program)
+        if unsupported_sign:
+            flags = (*flags, "PROGRAM_TOLERANCE_SIGN_UNVERIFIED")
+        elif _printed_program_oot(program, token):
+            flags = (*flags, "PROGRAM_OUT_OF_TOLERANCE")
+    partial = component_layout or kind in {"diameter/depth", "chamfer"}
+    meaning = f"{native_kind if component_layout else kind}:{role}"
+    return _Choice(replace(selection, validation_flags=flags), meaning, "CMM", partial, primary), ""
+
+
+def _machine_choice(item, target, options, mapped_column, ref, *, component_layout=False):
     r = item.source
+    if ref and ref.transform == "unresolved":
+        return None, "TRANSFORM_UNVERIFIED"
+    if r.actual_column == "MEAS":
+        return _meas_choice(item, target, options, ref, component_layout=component_layout)
     if r.actual_column != "Actual":
         return None, "UNSUPPORTED_SOURCE_PROFILE"
+    if ref and ref.source_component:
+        return None, "SOURCE_COMPONENT_UNSUPPORTED"
     target_kind, target_axis = _family(target.type_label)
     source_kind, _ = _family(r.characteristic)
     role, partial = _scalar_source(r, target_kind, target_axis, ref.role if ref else "")
@@ -330,11 +466,14 @@ def _machine_choice(item, target, options, mapped_column, ref):
     selector = ref or SourceRef(*item.key, mapped_column or column, role, transform)
     selection = Selection(selector, column, role, token, rendered,
                           "EXPLICIT_SOURCE_BINDING" if ref else "EXPLICIT_CONTROL_COLUMN" if mapped_column else "NUMBERED_MACHINE")
-    flags = _validate(target, selection, r)
+    if role == "profile_points":
+        flags = ("PROFILE_AGGREGATION_UNVERIFIED", "TOLERANCE_NOT_VERIFIED")
+    else:
+        flags = _validate(target, selection, r)
     if target_kind == "angle" and "PROGRAM_REQUIREMENT_NOMINAL_CONFLICT" in flags:
         if not (ref and ref.role == "angle" and ref.transform == "identity"):
             return None, "TRANSFORM_UNVERIFIED"
-    if column == "Actual" and role not in {"control", "profile_offset"} and _printed_program_oot(r, token):
+    if column == "Actual" and role not in {"control", "profile_offset", "profile_points"} and _printed_program_oot(r, token):
         flags = (*flags, "PROGRAM_OUT_OF_TOLERANCE")
     return _Choice(replace(selection, validation_flags=flags), f"{target_kind}:{role}", "CMM", partial), ""
 
@@ -351,7 +490,10 @@ def _printed_program_oot(record, token):
 
 
 def _quantity(requirement):
-    matches = re.findall(r"(?<![\d.])([1-9][0-9]*)\s*(?:OFF|PLCS?|PLACES)\b", requirement, re.IGNORECASE)
+    matches = [
+        match[1] for match in re.finditer(r"(?<![\w.,])([1-9][0-9]*)" + _QUANTITY_SUFFIX, requirement, re.IGNORECASE)
+        if not requirement[:match.start()].rstrip().endswith(("-", "−", "–", "—", "+"))
+    ]
     return int(matches[0]) if len(matches) == 1 else None
 
 
@@ -368,8 +510,12 @@ def _manual_choice(item, target, ref):
             tooling, validation = "Thread Gauge", ("INFERRED_TOOLING",)
     elif kind == "note" and value.casefold() == "noted":
         role = "note"
-    elif kind == "chamfer" and re.fullmatch(rf"{_NUMBER}\s*(?:mm)?\s*[X×]\s*{_NUMBER}\s*°", value, re.IGNORECASE):
+    elif kind == "chamfer" and (chamfer := _CHAMFER_TEXT.fullmatch(value)):
+        if not (Decimal(chamfer["length"]) > 0 and 0 < Decimal(chamfer["angle"]) < 180):
+            return None, "MANUAL_CHAMFER_OUT_OF_RANGE"
         role = "value"
+        if not chamfer["unit"]:
+            validation = ("MANUAL_ANGLE_UNIT_NOT_PRINTED",)
     elif kind == "surface" and re.fullmatch(
         rf"(?:Ra\s*{_NUMBER}|{_NUMBER}\s*Ra)(?:\s*[µμu]m)?", value, re.IGNORECASE,
     ):
@@ -389,7 +535,7 @@ def _manual_choice(item, target, ref):
                           "CONFORMS" if role == "pass" else value,
                           "EXPLICIT_SOURCE_BINDING" if ref else "MANUAL_SOURCE")
     if role in ("value", "diameter"):
-        validation = _validate(target, selection)
+        validation = (*validation, *_validate(target, selection))
     return _Choice(replace(selection, validation_flags=validation), f"{kind}:{role}", tooling, partial), ""
 
 
@@ -420,8 +566,8 @@ def _validate(target, selection, record=None):
     if re.fullmatch(r"\[.+\]|.*\bBASIC\b.*", text, re.IGNORECASE):
         return ("BASIC", "TOLERANCE_NOT_VERIFIED")
     text = re.sub(r"\s+(?:ALONG THE GROOVE|TYP\.?)$", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"(?:\s*\(\s*[0-9]+\s*(?:OFF|PLCS?|PLACES)\s*\)|"
-                  r"\s+[0-9]+\s*(?:OFF|PLCS?|PLACES))$", "", text, flags=re.IGNORECASE).rstrip()
+    text = re.sub(rf"(?:\s*\(\s*[0-9]+{_QUANTITY_SUFFIX}\s*\)|"
+                  rf"\s+[0-9]+{_QUANTITY_SUFFIX})$", "", text, flags=re.IGNORECASE).rstrip()
     text = _measurement_text(text, kind)
     nominal = lower = upper = None
     limit = re.fullmatch(rf"({_NUMBER})\s+(MIN|MAX)", text, re.IGNORECASE)
@@ -498,6 +644,8 @@ def _associated_items(active, groups):
     associations = defaultdict(list)
     candidates = defaultdict(set)
     for item in active:
+        if item.evidence.actual_column == "MEAS" or item.evidence.kind == "raster_block":
+            continue
         bounds = _range_bounds(item)
         parents = [parent for parent in groups if _in_range(parent, bounds)] if bounds else (item.parent,)
         for parent in parents:
@@ -554,6 +702,9 @@ def _resolve_explicit(options, items, active, targets, candidates, issues):
     result = {}
     ownership = defaultdict(list)
     scopes = {}
+    holds = {}
+    proposals = defaultdict(list)
+    proposed_keys = {binding.target_key for binding in options.proposed_bindings}
     entries = [(binding, False) for binding in options.bindings]
     entries.extend((binding, True) for binding in options.proposed_bindings)
     for binding, proposed in entries:
@@ -562,18 +713,38 @@ def _resolve_explicit(options, items, active, targets, candidates, issues):
             issues.append(f"UNKNOWN_BOUND_TARGET: {binding.target_key}")
             continue
         choices = []
-        for ref in binding.sources:
+        claims = []
+        has_meas = False
+        pending_transform = any(ref.transform == "unresolved" for ref in binding.sources)
+        for position, ref in enumerate(binding.sources, 1):
             key = _ref_key(ref)
             source = items.get(key)
             if source is None or source.marker:
                 issues.append(f"UNKNOWN_BOUND_SOURCE: {binding.target_key} source {ref.source_index}")
                 continue
+            if proposed or pending_transform:
+                component = f" component {ref.source_component}" if ref.source_component else ""
+                proposal = f"{binding.target_key}: {ref.column}{component}, role {ref.role}, transform {ref.transform}"
+                if binding.component_layout:
+                    proposal += f", ordered component {position} of {len(binding.sources)}"
+                elif pending_transform and len(binding.sources) > 1:
+                    proposal += f", source {position} of {len(binding.sources)}"
+                if binding.proposal_note:
+                    proposal += f" — {binding.proposal_note}"
+                if options.reference:
+                    proposal += f" [{options.reference}]"
+                proposals[key].append(proposal)
+            if proposed:
+                candidates[key].add(binding.target_key)
+                continue
             if key not in active:
-                if not proposed:
-                    issues.append(f"CROSS_ARTICLE_BINDING: {binding.target_key} source {ref.source_index}")
+                issues.append(f"CROSS_ARTICLE_BINDING: {binding.target_key} source {ref.source_index}")
                 continue
             candidates[key].add(binding.target_key)
-            if proposed:
+            is_meas = source.evidence.actual_column == "MEAS"
+            has_meas |= is_meas
+            if binding.component_layout and not is_meas:
+                holds[binding.target_key] = (*holds.get(binding.target_key, ()), "COMPONENT_LAYOUT_REQUIRES_MEAS")
                 continue
             parent, _ = _target_parts(target.char_no)
             bounds = _range_bounds(source)
@@ -582,24 +753,44 @@ def _resolve_explicit(options, items, active, targets, candidates, issues):
                 issues.append(f"EXPLICIT_SOURCE_CONTEXT_CONFLICT: {binding.target_key} source {ref.source_index}")
                 continue
             if ref.kind == "machine":
-                choice, hold = _machine_choice(source, target, options, None, ref)
+                choice, hold = _machine_choice(source, target, options, None, ref,
+                                               component_layout=binding.component_layout)
             else:
                 choice, hold = _manual_choice(source, target, ref)
                 if choice and choice.selection.role == "pass" and not _pass_scope_matches(source, (target,)):
                     choice, hold = None, "MANUAL_PASS_QUANTITY_CONFLICT"
             if not choice:
-                issues.append(f"INVALID_SOURCE_BINDING: {binding.target_key}: {hold}")
+                if is_meas or binding.component_layout or ref.transform == "unresolved":
+                    holds[binding.target_key] = (*holds.get(binding.target_key, ()), hold)
+                else:
+                    issues.append(f"INVALID_SOURCE_BINDING: {binding.target_key}: {hold}")
                 continue
             choices.append(choice)
-            ownership[key].append((binding, choice, matches_parent))
+            claims.append((key, choice, matches_parent))
+        if proposed and binding.target_key not in result:
+            holds[binding.target_key] = ("FEATURE_MAPPING_UNVERIFIED",)
         if not proposed:
-            if not _same_meaning(choices, compound=True):
+            if binding.component_layout:
+                reason = ""
+                if len(choices) < 2 or len(choices) != len(binding.sources):
+                    reason = "COMPONENT_LAYOUT_INCOMPLETE"
+                elif not any(choice.primary_component for choice in choices):
+                    reason = "COMPONENT_LAYOUT_PRIMARY_ROLE_UNVERIFIED"
+                if reason:
+                    holds[binding.target_key] = (*holds.get(binding.target_key, ()), reason)
+                    choices = []
+            elif (has_meas or pending_transform) and len(choices) != len(binding.sources):
+                choices = []
+            elif not _same_meaning(choices, compound=True):
                 issues.append(f"EXPLICIT_SOURCE_ROLE_CONFLICT: {binding.target_key}")
             if (len(choices) == 2
                     and {c.selection.role for c in choices} in ({"diameter", "depth"}, {"angle", "length"})
-                    and all(c.partial for c in choices)):
+                    and all(c.partial and c.selection.resolved_column != "MEAS" for c in choices)):
                 choices = [replace(c, partial=False) for c in choices]
             result[binding.target_key] = tuple(choices)
+            if choices:
+                for key, choice, matches_parent in claims:
+                    ownership[key].append((binding, choice, matches_parent))
     for key, owners in ownership.items():
         bindings = [binding for binding, _, _ in owners]
         groups = {binding.reuse_group for binding in bindings}
@@ -627,12 +818,14 @@ def _resolve_explicit(options, items, active, targets, candidates, issues):
             issues.append("INVALID_MANUAL_GROUP_SCOPE: PASS selector, context, quantity or targets conflict")
             continue
         for target in group:
+            if target.char_no in proposed_keys:
+                continue
             choice, _ = _manual_choice(source, target, scope.source)
             candidates[key].add(target.char_no)
             result[target.char_no] = (replace(choice, selection=replace(
                 choice.selection, rule="APPROVED_MANUAL_GROUP_SCOPE")),)
             scopes[target.char_no] = source.key
-    return result, set(ownership) | set(scopes.values())
+    return result, set(ownership) | set(scopes.values()), holds, proposals
 
 
 def _possible_remeasurement(sources):
@@ -868,19 +1061,18 @@ def plan_packet(form: Form3, reports: tuple[ParsedReport, ...], options: Transfe
     groups = defaultdict(list)
     for target in targets.values():
         groups[_target_parts(target.char_no)[0]].append(target)
-    items = _inventory(reports, assignments)
+    items = _inventory(reports, assignments, options)
     active = {key: item for key, item in items.items() if article and item.evidence.article == article}
     associates, candidates = _associated_items(active.values(), groups)
-    choices, used = _resolve_explicit(options, items, active, targets, candidates, issues)
+    choices, used, notes, proposals = _resolve_explicit(options, items, active, targets, candidates, issues)
     columns = {mapping.target_key: mapping.column for mapping in options.control_columns}
     for key in columns:
         scope = (targets[key],) if key in targets and _target_parts(key)[1] else groups.get(key, ())
         if not scope or any(_family(t.type_label)[0] not in _CONTROLS | _MAPPED_CONTROLS for t in scope):
             issues.append(f"INVALID_CONTROL_COLUMN_SCOPE: {key}")
-    notes = {}
     markers = Counter(item.parent for item in active.values() if item.marker)
     for parent, group in groups.items():
-        remaining = [t for t in group if t.char_no not in choices]
+        remaining = [t for t in group if t.char_no not in choices and t.char_no not in notes]
         if not remaining:
             continue
         sources = [item for item in associates[parent] if item.key not in used]
@@ -914,7 +1106,8 @@ def plan_packet(form: Form3, reports: tuple[ParsedReport, ...], options: Transfe
             "selected" if key in selected else "grouped_unassigned" if candidates[key] else "orphan"
         )
         sources.append(replace(item.evidence, candidate_targets=tuple(sorted(candidates[key])),
-                               selected_targets=tuple(selected[key]), disposition=disposition))
+                               selected_targets=tuple(selected[key]), disposition=disposition,
+                               mapping_proposals=tuple(proposals[key])))
     return PacketPlan(
         form.sha256, form.sheet_name, form.sheet_path, reports, options, article, tuple(decisions), tuple(sources),
         _coverage(form.targets, decisions, sources), tuple(dict.fromkeys(issues)), tuple(dict.fromkeys(warnings)),

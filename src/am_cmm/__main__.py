@@ -11,7 +11,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command")
     command = commands.add_parser("transfer", help="Transfer a local report package without opening a desktop window")
     command.add_argument("--form3", required=True, type=Path, help="Partially populated Form 3 XLSX")
-    command.add_argument("--report", required=True, action="append", type=Path, help="GEOPAK PDF (repeat for each report)")
+    command.add_argument("--report", required=True, action="append", type=Path, help="CMM report PDF (repeat for each report)")
     command.add_argument("--output", required=True, type=Path, help="New draft XLSX path (must not exist)")
     command.add_argument("--options", type=Path, help="Package options JSON. Explicit package flags override its fields.")
     command.add_argument("--article", help="One labelled serial or an article name configured in the options file")

@@ -5,9 +5,9 @@ build-backend = "hatchling.build"
 [project]
 name = "am-cmm-fair"
 version = "0.1.0"
-description = "Local deterministic diameter and single-distance transfer into draft Form 3 workbooks"
+description = "Local evidence-driven CMM report transfer into draft Form 3 workbooks"
 requires-python = ">=3.12"
-dependencies = ["pdfplumber>=0.11,<0.12"]
+dependencies = ["pdfplumber>=0.11,<0.12", "pillow>=11,<13", "pypdfium2>=4.30,<6"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "openpyxl>=3.1.5,<4", "reportlab>=4,<5", "pillow>=11,<13", "hatchling==1.28.0", "editables==0.5"]

@@ -13,7 +13,7 @@ from pathlib import Path
 import posixpath
 import re
 import struct
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import TYPE_CHECKING
 from xml.dom import Node, minidom
 from xml.parsers.expat import ExpatError
@@ -92,6 +92,8 @@ _REVIEW_HEADERS = (
     'Source upper tolerance', 'Source lower tolerance', 'Source raw text', 'Selected targets',
     'Raw char no.', 'Characteristic evidence', 'Requirement evidence', 'Existing tooling',
     'Proposed tooling', 'Tooling written', 'Target validation',
+    'Source component', 'Source unit', 'Source verification', 'Source bbox (PDF pt)',
+    'Source extraction', 'Source review reference', 'Mapping proposal',
 )
 
 
@@ -1536,6 +1538,16 @@ def _reopen(path, review_name, plan):
 def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
     """Patch a package snapshot and publish only a validated, non-colliding draft."""
     input_path, output_path = Path(input_path), Path(output_path)
+    packet = plan.packet_proof is not None
+    if packet:
+        from .packet_writer import (
+            PacketWriteProof, packet_output_path, prepare_packet_crops, validate_packet_inputs,
+            validate_packet_proof,
+        )
+
+        if type(plan.packet_proof) is not PacketWriteProof:
+            raise ValueError('Invalid packet write proof')
+        output_path = packet_output_path(output_path, getattr(plan.packet_proof.packet_plan, 'options', None))
     if output_path.suffix.casefold() != '.xlsx':
         raise ValueError('Draft output must use the .xlsx extension')
     if (output_path.resolve() == input_path.resolve() or os.path.lexists(output_path)):
@@ -1545,24 +1557,22 @@ def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
     expected = plan.metadata.get('workbook_sha256')
     if expected and expected != digest:
         raise ValueError('Workbook changed during transfer; no draft was published')
-    packet = plan.packet_proof is not None
-    if packet:
-        from .packet_writer import PacketWriteProof, validate_packet_inputs, validate_packet_proof
-
-        if type(plan.packet_proof) is not PacketWriteProof:
-            raise ValueError('Invalid packet write proof')
-    elif ('packet_version' in plan.metadata
-          or any('Source ID' in row or 'Target disposition' in row for row in plan.review_rows)):
-        raise ValueError('Missing packet write proof')
-    else:
+    if not packet:
+        if ('packet_version' in plan.metadata
+              or any('Source ID' in row or 'Target disposition' in row for row in plan.review_rows)):
+            raise ValueError('Missing packet write proof')
         plan = replace(plan, metadata={**plan.metadata, 'workbook_sha256': digest})
     temporary = None
+    crops = None
+    published = False
     try:
         with ZipFile(BytesIO(source)) as original:
             package = _Package(original)
             form = _discover(package, digest, reporting_groups=packet)
             if packet:
-                plan = validate_packet_proof(plan, form)
+                with TemporaryDirectory(prefix='am-cmm-proof-') as directory:
+                    plan = validate_packet_proof(plan, form, evidence_dir=Path(directory))
+                    crops = prepare_packet_crops(Path(directory), output_path, plan.packet_proof.packet_plan.sources)
             else:
                 _validate_writes(plan, form)
             review_name, review_path = _append_review(package)
@@ -1593,9 +1603,12 @@ def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
             raise ValueError('Workbook changed during transfer; no draft was published')
         if packet:
             validate_packet_inputs(plan.packet_proof, output_path)
+        if crops is not None:
+            crops.verify()
         # Publishing a hard link is atomic and refuses to replace a racing destination.
         try:
             os.link(temporary, output_path)
+            published = True
         except FileExistsError as exc:
             raise ValueError('Draft output was created by another process') from exc
     except (BadZipFile, NotImplementedError, RuntimeError) as exc:
@@ -1603,4 +1616,6 @@ def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+        if crops is not None and not published:
+            crops.discard()
     return output_path

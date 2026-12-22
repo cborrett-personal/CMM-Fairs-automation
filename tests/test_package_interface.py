@@ -44,6 +44,44 @@ def test_desktop_ordinary_job_needs_only_input_files(tmp_path):
     assert _saved(form, "G17", "J17") == (None, None)
 
 
+@pytest.mark.parametrize("orphaned_evidence", [False, True], ids=["new", "orphaned-evidence"])
+def test_desktop_transcribed_raster_uses_next_test_only_draft_name(tmp_path, monkeypatch, orphaned_evidence):
+    from am_cmm import image_report
+    from test_image_workflow import _form, _options, _raster
+
+    monkeypatch.setattr(image_report, "_vision", lambda paths: {})
+    form = _form(tmp_path / "job.xlsx")
+    report, evidence = _raster(tmp_path)
+    options = _options(evidence=[evidence])
+    assert options.test_only is False
+
+    base = tmp_path / "job-TEST_ONLY-CMM-draft.xlsx"
+    if orphaned_evidence:
+        sidecar = tmp_path / "job-TEST_ONLY-CMM-draft-sources"
+        sidecar.mkdir()
+        prior_evidence = sidecar / "prior-crop.png"
+        prior_evidence.write_bytes(b"existing evidence")
+        with pytest.raises(FileExistsError):
+            desktop.transfer_with_options(form, (report,), base, options=options)
+
+    first = desktop.transfer_with_options(form, (report,), options=options)
+    original = first.output_path.read_bytes()
+    second = desktop.transfer_with_options(form, (report,), options=options)
+
+    assert first.test_only and second.test_only
+    assert second.output_path.is_file()
+    assert first.output_path.read_bytes() == original
+    if orphaned_evidence:
+        assert first.output_path == tmp_path / "job-TEST_ONLY-CMM-draft-2.xlsx"
+        assert second.output_path == tmp_path / "job-TEST_ONLY-CMM-draft-3.xlsx"
+        assert not base.exists()
+        assert list(sidecar.iterdir()) == [prior_evidence]
+        assert prior_evidence.read_bytes() == b"existing evidence"
+    else:
+        assert first.output_path == base
+        assert second.output_path == tmp_path / "job-TEST_ONLY-CMM-draft-2.xlsx"
+
+
 def test_cli_deduplicates_report_content_at_different_paths(tmp_path):
     form = make_workbook(tmp_path / "job.xlsx")
     report = make_pdf(tmp_path / "inspection.pdf")
