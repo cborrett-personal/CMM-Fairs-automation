@@ -51,7 +51,25 @@ Repeat `--report` for each PDF. Use `--article` to select a serial, `--confirm-p
 
 Provide a new output path on a local filesystem that supports hard links, such as APFS or NTFS. Exit code 0 means the importer saved a draft and may include held measurements or pending validation. Exit code 2 indicates a blocked transfer or an input/output error. If the workbook can safely be copied, the blocked run saves a draft with zero measurement writes and the reasons in CMM Review.
 
-Coverage distinguishes target rows, Result cells, selected readings and unique sources. Review includes partial targets, existing results, held and source-absent targets, orphan sources, other articles and validation still pending. Image-measurement tables need reliable structured readings and an approved feature map. Uncertain OCR readings and proposed mappings require review before they can supply Results.
+Coverage distinguishes target rows, Result cells, selected readings and unique sources. Review includes partial targets, existing results, held and source-absent targets, orphan sources, other articles and validation still pending.
+
+## Raster MEAS reports
+
+Use the same transfer command or desktop options file for supported raster MEAS PDFs. The importer inventories the native blocks and shows held readings in CMM Review. It saves the crops in a folder named `<draft-stem>-sources` beside the draft. Keep the folder with the workbook so the relative crop locations remain usable. Local OCR, when available, provides candidates for review.
+
+To use source-reviewed readings, add a `raster_evidence` array to the transfer options JSON. Each entry needs `report_sha256`, `transcription_path`, `transcription_sha256` and a review `reference`. Use a version 1 transcription of the native source crops and exact 64-digit lowercase SHA-256 fingerprints. The loader resolves a relative transcription path from the options file. The writer checks both files again before publishing. These drafts have a TEST ONLY review banner and a TEST ONLY filename marker. [Transcription format](src/am_cmm/image_report.py)
+
+Add a separate approved `bindings` entry for each destination. Each source selector needs the report SHA-256, `kind` set to `machine`, the one-based `source_index` from CMM Review, `column` set to `MEAS`, the printed `source_component` and a compatible `role`. For example, use component `D` and role `diameter` for a Diameter row, or component `Z` and role `length` for Distance. Select `transform` of `magnitude` on a length binding only when the reporting convention calls for it. The review retains the signed source spelling, printed unit and separate validation results for each selection.
+
+An `M` component needs a reviewed feature label that establishes its role. A PC-DMIS Distance or Width label such as `DIST3` supports an explicit Distance or Width binding. A supported control code such as `FCPERP` supports its corresponding control role. The writer verifies the delivered crop files before publishing the workbook and keeps existing evidence folders intact.
+
+For a confirmed target that reports several native components in one Result cell, set `component_layout` to `true` on its approved binding. List the verified MEAS selectors in the required order with each component's own role. At least one component must match the target's primary characteristic. The importer writes the separate readings on consecutive lines only when every selector is valid and flags compound requirement validation as pending.
+
+Keep unconfirmed associations in `proposed_bindings` and describe any requested arithmetic or unresolved geometry in `proposal_note`. A proposal keeps the target pending until there is an approved binding. For complementary reports with different printed serials, record an explicit `report_articles` alias and select that article. Review keeps each report's original serial.
+
+Set `transform` to `unresolved` when a proposed calculation has no supported transform. The source and requested calculation stay visible in review and the Result stays held under that selector.
+
+To copy supporting GEOPAK points to a Profile target, approve a binding that lists the scalar Distance `Actual` sources in order with role `profile_points` and transform `identity`. The draft copies the signed readings onto consecutive lines and marks profile aggregation as pending.
 
 ## Strict legacy profile and synthetic trials
 

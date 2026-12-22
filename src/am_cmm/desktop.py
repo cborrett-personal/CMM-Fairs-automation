@@ -17,7 +17,7 @@ def _new_output(source, *, test_only=False):
     suffix = "-TEST_ONLY-CMM-draft" if test_only else "-CMM-draft"
     candidate = source.with_name(source.stem + suffix + ".xlsx")
     count = 2
-    while candidate.exists() or candidate.is_symlink():
+    while os.path.lexists(candidate) or os.path.lexists(candidate.with_name(f"{candidate.stem}-sources")):
         candidate = source.with_name(source.stem + suffix + f"-{count}.xlsx")
         count += 1
     return candidate
@@ -69,7 +69,7 @@ def transfer_with_options(form_path, report_paths, output_path=None, *, options=
     if output_path is None:
         from .workbook import read_form3
 
-        test_only = options.test_only or read_form3(form_path, reporting_groups=True).test_only
+        test_only = options.draft_test_only or read_form3(form_path, reporting_groups=True).test_only
         output = _new_output(form_path, test_only=test_only)
     else:
         output = Path(output_path)

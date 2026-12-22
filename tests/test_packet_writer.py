@@ -12,7 +12,7 @@ from reportlab.pdfgen.canvas import Canvas
 
 from am_cmm import service, workbook
 from am_cmm.desktop import _format_outcome
-from am_cmm.packet_models import TransferOptions
+from am_cmm.packet_models import SourceRef, TargetBinding, TransferOptions
 from test_geopak_layout import _DETAIL_HEADINGS, _HEADINGS, _HEIGHT, _text
 from tools.generate_fixtures import FORMULA, make_workbook
 
@@ -21,7 +21,8 @@ def _digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def _pdf(path, *, serial="41", first="10.0042", list_actuals=("5.0060", "5.0040"), dims=None, manual=True):
+def _pdf(path, *, serial="41", first="10.0042", list_actuals=("5.0060", "5.0040"), dims=None, manual=True,
+         manual_entries=("#BUB_17", "PASS", "Bub 18", "R 1.82"), measurements=None):
     canvas = Canvas(str(path), pagesize=(595, _HEIGHT), invariant=True)
     canvas.setFont("Helvetica", 9)
     canvas.drawCentredString(298, _HEIGHT - 35, "Measurement Report")
@@ -36,7 +37,7 @@ def _pdf(path, *, serial="41", first="10.0042", list_actuals=("5.0060", "5.0040"
     _text(canvas, 132, _HEADINGS)
     _text(canvas, 142, _DETAIL_HEADINGS)
     canvas.setFont("Helvetica", 8)
-    records = [
+    records = measurements if measurements is not None else [
         ("12", "100", "1", "Diameter", "10.000", first),
         ("13", "190", "1", "Diameter", "5.000", list_actuals[0]),
         ("14", "130", "5", "Distance", "25.000", "25.0600"),
@@ -51,7 +52,7 @@ def _pdf(path, *, serial="41", first="10.0042", list_actuals=("5.0060", "5.0040"
         _text(canvas, top, [(68, dim), (92, line), (117, f"FEATURE_{number}"), (303, nominal),
                             (358, "+0.100"), (411, actual), (463, "+0.001")])
         _text(canvas, top + 10, [(92, number), (117, kind), (358, "-0.100"), (463, "0.002")])
-    entries = ("#BUB_17", "PASS", "Bub 18", "R 1.82") if manual else ()
+    entries = manual_entries if manual else ()
     for index, text in enumerate(entries):
         _text(canvas, 335 + index * 10, [(43, text)])
     canvas.setFont("Helvetica", 9)
@@ -90,6 +91,84 @@ def _form(path, layout="candidate", *, shared_tooling=False, char_labels=(),
 def _review(book):
     rows = list(book["CMM Review"].values)
     return [dict(zip(rows[7], row, strict=True)) for row in rows[8:]]
+
+
+def test_saved_manual_chamfer_requires_a_valid_length_and_angle(tmp_path):
+    form = _form(tmp_path / "input.xlsx")
+    with closing(load_workbook(form)) as source:
+        sheet = source["AS9102 Form 3"]
+        sheet["E22"] = sheet["E23"] = "Chamfer"
+        source.save(form)
+    invalid, valid = "1 X180", "0.47 X45"
+    pdf = _pdf(tmp_path / "chamfer.pdf", dims={"12"}, manual_entries=("#BUB_17", invalid, "#BUB_18", valid))
+    outcome = service.transfer_package(form, pdf, tmp_path / "draft.xlsx",
+                                       options=TransferOptions(pairing_confirmed=True))
+    assert not outcome.blocked
+    with closing(load_workbook(outcome.output_path)) as saved:
+        sheet = saved["AS9102 Form 3"]
+        assert sheet["G22"].value is None
+        assert sheet["G23"].value == valid
+        rows = _review(saved)
+        assert any(row["Status"] == "SOURCE" and row["Source value"] == invalid for row in rows)
+        selected, = [row for row in rows if row["Component value"] == valid]
+        assert "MANUAL_ANGLE_UNIT_NOT_PRINTED" in selected["Validation"]
+
+
+def test_saved_profile_points_keep_explicit_order_sign_and_current_source_fingerprint(tmp_path):
+    form = _form(tmp_path / "input.xlsx")
+    with closing(load_workbook(form)) as source:
+        sheet = source["AS9102 Form 3"]
+        sheet["E17"] = "Profile"
+        sheet["F17"] = "unreadable profile requirement"
+        source.save(form)
+
+    def measurements(tokens):
+        return [("12", str(i * 10), str(i), "Distance", "0.0000", token) for i, token in enumerate(tokens, 1)]
+
+    def options_for(pdf):
+        digest = _digest(pdf)
+        refs = tuple(SourceRef(digest, "machine", i, "Actual", "profile_points") for i in (3, 1, 2))
+        return TransferOptions(pairing_confirmed=True, bindings=(TargetBinding("12", refs),),
+                               report_sha256s=(digest,), scalar_magnitude=True)
+
+    initial = _pdf(tmp_path / "first.pdf", manual=False, measurements=measurements(("-0.04121", "+0.03104", "0.00200")))
+    revised = _pdf(tmp_path / "revised.pdf", manual=False, measurements=measurements(("-0.03221", "+0.02504", "0.00100")))
+    first_options = options_for(initial)
+    unbound = service.transfer_package(form, initial, tmp_path / "unbound-profile.xlsx",
+                                       options=TransferOptions(pairing_confirmed=True))
+    assert not unbound.blocked and unbound.target_outcomes[0].rendered_value is None
+
+    binding, = first_options.bindings
+    for field, value in (("column", "Error"), ("transform", "magnitude"), ("transform", "unresolved")):
+        invalid = replace(binding.sources[0], **{field: value})
+        options = replace(first_options, bindings=(replace(binding, sources=(invalid, *binding.sources[1:])),))
+        held = service.transfer_package(form, initial, tmp_path / f"held-{value}.xlsx", options=options)
+        assert held.target_outcomes[0].rendered_value is None
+        with closing(load_workbook(held.output_path)) as book:
+            assert book["AS9102 Form 3"]["G17"].value is None
+
+    stale = service.transfer_package(form, revised, tmp_path / "stale.xlsx", options=first_options)
+    assert stale.blocked and stale.transferred == 0
+    assert any("REPORT_FINGERPRINT_MISMATCH" in message for message in stale.messages)
+
+    for index, (pdf, options, expected) in enumerate((
+        (initial, first_options, ["0.00200", "-0.04121", "+0.03104"]),
+        (revised, options_for(revised), ["0.00100", "-0.03221", "+0.02504"]),
+    )):
+        result = service.transfer_package(form, pdf, tmp_path / f"profile-{index}.xlsx", options=options)
+        assert not result.blocked and result.transferred == 1
+        assert result.target_outcomes[0].disposition == "partial"
+        assert "PROFILE_AGGREGATION_UNVERIFIED" in result.target_outcomes[0].validation_flags
+        with closing(load_workbook(result.output_path)) as book:
+            sheet = book["AS9102 Form 3"]
+            assert sheet["G17"].value == "\n".join(expected)
+            assert sheet["J17"].value == "CMM"
+            rows = [row for row in _review(book) if row["Component value"]]
+            assert [row["Source value"] for row in rows] == expected
+            assert [row["Source record"] for row in rows] == ["3", "1", "2"]
+            assert {row["Source column"] for row in rows} == {"Actual"}
+            assert {row["Source role"] for row in rows} == {"profile_points"}
+            assert all("PROFILE_AGGREGATION_UNVERIFIED" in row["Validation"] for row in rows)
 
 
 @pytest.mark.parametrize(("layout", "name", "char"), [

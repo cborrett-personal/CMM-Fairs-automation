@@ -3,12 +3,15 @@
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
+from os.path import lexists
 from pathlib import Path
+import re
+from shutil import copytree, rmtree
+from stat import S_ISDIR
 
-from .models import ParsedReport
 from .packet import plan_packet
 from .packet_models import PacketPlan, TransferOptions
-from .parser import parse_cmm
+from .service import load_package_report
 from .workbook import DraftPlan, Form3, read_form3, write_draft
 
 
@@ -18,12 +21,73 @@ class PacketWriteProof:
     report_inputs: tuple[tuple[Path, str], ...]
 
 
-def load_package_report(path: Path, options: TransferOptions) -> ParsedReport:
-    """Load structured evidence for the selected input profile."""
-    report = parse_cmm(path)
-    if not report.sha256:
-        raise ValueError(f"Cannot read report {path.name}")
-    return report
+_TEST_ONLY_NAME = re.compile(r"(?<![a-z0-9])TEST[ _-]?ONLY(?![a-z0-9])", re.IGNORECASE | re.ASCII)
+
+
+def packet_output_path(path: Path, options: TransferOptions) -> Path:
+    if type(options) is not TransferOptions:
+        raise ValueError("Invalid packet write proof")
+    if options.raster_evidence and not _TEST_ONLY_NAME.search(path.stem):
+        return path.with_name(f"TESTONLY-{path.name}")
+    return path
+
+
+def _crop_fingerprints(directory):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("Raster evidence directory is missing or invalid")
+    files = {}
+    for path in directory.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("Raster evidence contains a symbolic link")
+        if path.is_file():
+            files[path.relative_to(directory).as_posix()] = sha256(path.read_bytes()).hexdigest()
+        elif not path.is_dir():
+            raise ValueError("Raster evidence contains an unsupported file")
+    return files
+
+
+@dataclass(frozen=True)
+class PublishedCrops:
+    directory: Path
+    directory_id: tuple[int, int]
+    files: dict[str, str]
+
+    def _owns_directory(self):
+        try:
+            info = self.directory.lstat()
+        except FileNotFoundError:
+            return False
+        return S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == self.directory_id
+
+    def verify(self):
+        try:
+            if self._owns_directory() and _crop_fingerprints(self.directory) == self.files:
+                return
+        except (OSError, ValueError):
+            pass
+        raise ValueError("Raster evidence crops changed during transfer; no draft was published")
+
+    def discard(self):
+        if self._owns_directory():
+            rmtree(self.directory)
+
+
+def prepare_packet_crops(staging, output_path, sources):
+    files = _crop_fingerprints(staging)
+    if any(source.source_crop and source.source_crop not in files for source in sources):
+        raise ValueError("Raster review references a missing crop; no draft was published")
+    if not files:
+        return None
+    destination = output_path.with_name(f"{output_path.stem}-sources")
+    destination.mkdir(mode=0o700, parents=True)
+    info = destination.lstat()
+    crops = PublishedCrops(destination, (info.st_dev, info.st_ino), files)
+    try:
+        copytree(staging, destination, dirs_exist_ok=True)
+    except BaseException:
+        crops.discard()
+        raise
+    return crops
 
 
 def _read_digest(path: Path) -> str:
@@ -38,12 +102,26 @@ def _assert_report_digest(source: Path, expected: str, actual: str) -> None:
         raise ValueError(f"PDF changed during transfer ({source.name}); no draft was published")
 
 
+def verify_raster_transcription(entry) -> Path:
+    path = Path(entry.transcription_path)
+    try:
+        digest = sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ValueError(f"Cannot verify raster transcription fingerprint ({path.name})") from exc
+    if digest != entry.transcription_sha256:
+        raise ValueError(f"Raster transcription changed during transfer ({path.name}); no draft was published")
+    return path
+
+
 def validate_packet_inputs(proof: PacketWriteProof, output_path: Path) -> None:
-    """Recheck the exact uploaded PDFs immediately before publication."""
+    """Recheck the exact uploaded PDFs and raster transcriptions before publication."""
     for path, digest in proof.report_inputs:
         if output_path.resolve() == path.resolve():
             raise ValueError("Draft output must be distinct from every input report")
         _assert_report_digest(path, digest, _read_digest(path))
+    for entry in proof.packet_plan.options.raster_evidence:
+        if output_path.resolve() == verify_raster_transcription(entry).resolve():
+            raise ValueError("Draft output must be distinct from every input transcription")
 
 
 def _source_row(evidence, serial):
@@ -56,12 +134,12 @@ def _source_row(evidence, serial):
         "Source serial": serial,
         "Source ID": f"{evidence.report_sha256}/{evidence.kind}/{evidence.source_index}",
         "Source disposition": evidence.disposition,
-        "Source kind": "Machine record" if machine else "Balloon text",
+        "Source kind": {"machine": "Machine record", "raster_block": "Raster block"}.get(evidence.kind, "Balloon text"),
         "Source record": evidence.source_index if machine else "",
         "Source annotation": "" if machine else evidence.source_index,
         "PDF page": evidence.page,
         "Visual lines": visual,
-        "Source crop/location": f"PDF page {evidence.page}, visual lines {visual}",
+        "Source crop/location": evidence.source_crop or f"PDF page {evidence.page}, visual lines {visual}",
         "CMM Dim No.": evidence.dim_no,
         "CMM line": evidence.line_no if machine else "",
         "Element No.": evidence.element_no,
@@ -78,12 +156,19 @@ def _source_row(evidence, serial):
         "Detail nominal": evidence.detail_nominal,
         "Detail Actual": evidence.detail_actual,
         "Source raw text": evidence.raw_text,
-        "Source column": evidence.actual_column if machine else "annotation",
+        "Source column": evidence.actual_column if machine else "annotation" if evidence.kind == "manual" else "",
         "Source value": evidence.actual if machine else evidence.raw_text,
         "Balloon label": evidence.balloon_label,
         "Candidate targets": ", ".join(evidence.candidate_targets),
         "Selected targets": ", ".join(evidence.selected_targets),
         "Reason": evidence.association_evidence,
+        "Source component": evidence.component,
+        "Source unit": evidence.source_unit,
+        "Source verification": {True: "VERIFIED", False: "HELD"}.get(evidence.source_verified, ""),
+        "Source bbox (PDF pt)": ", ".join(map(str, evidence.source_bbox or ())),
+        "Source extraction": "; ".join(evidence.extraction_flags),
+        "Source review reference": evidence.source_review_reference,
+        "Mapping proposal": "\n".join(evidence.mapping_proposals),
     }
 
 
@@ -105,6 +190,7 @@ def _review_rows(form, packet):
         "partial": "PARTIAL_TARGET", "transferred": "TRANSFERRED",
     }
     rows = []
+    proposals = {binding.target_key: binding for binding in packet.options.proposed_bindings}
     for target, decision in zip(form.targets, packet.decisions, strict=True):
         status = statuses[decision.disposition]
         if status == "TRANSFERRED" and _requires_review(decision):
@@ -129,6 +215,7 @@ def _review_rows(form, packet):
             "Proposed tooling": decision.proposed_tooling,
             "Tooling written": decision.tooling_write,
             "Mapping reference": packet.options.reference,
+            "Mapping proposal": proposals[decision.target_key].proposal_note if decision.target_key in proposals else "",
         }
         if not decision.selections:
             rows.append(row)
@@ -167,7 +254,7 @@ def _metadata(form, proof):
     counts = packet_coverage(packet)
     coverage = ", ".join(f"{key.replace('_', ' ')} {value}" for key, value in counts.items() if key != "status")
     identities = ", ".join(f"{key} {value}" for key, value in sorted(form.identities.items()))
-    test_only = form.test_only or options.test_only
+    test_only = form.test_only or options.draft_test_only
     assumptions = []
     if options.pairing_confirmed:
         assumptions.append("pairing explicitly confirmed")
@@ -179,6 +266,8 @@ def _metadata(form, proof):
         assumptions.append("scalar-length magnitude enabled")
     if options.reference:
         assumptions.append(f"decision reference {options.reference}")
+    if options.raster_evidence:
+        assumptions.append("source-reviewed raster transcriptions")
     identity = f"Selected article: {packet.article or 'pending'} | FAIR: {identities or 'identifiers absent'}"
     report_inputs = "\n".join(f"{path.name} | SHA-256 {digest}" for path, digest in proof.report_inputs)
     transferred = packet.coverage.transferred_targets + packet.coverage.partial_targets
@@ -240,7 +329,7 @@ def _validate_destinations(form, packet):
         raise ValueError("Packet proof contains writes outside the verified Result and Tooling anchors")
 
 
-def validate_packet_proof(draft_plan: DraftPlan, form: Form3) -> DraftPlan:
+def validate_packet_proof(draft_plan: DraftPlan, form: Form3, *, evidence_dir: Path) -> DraftPlan:
     """Return a freshly regenerated draft only if it matches all supplied evidence."""
     proof = draft_plan.packet_proof
     if (
@@ -259,7 +348,7 @@ def validate_packet_proof(draft_plan: DraftPlan, form: Form3) -> DraftPlan:
         raise ValueError("Workbook changed during transfer; packet proof cannot be verified")
     reports = []
     for path, digest in proof.report_inputs:
-        report = load_package_report(path, packet.options)
+        report = load_package_report(path, packet.options, evidence_dir=evidence_dir)
         _assert_report_digest(path, digest, report.sha256)
         reports.append(report)
     authoritative = plan_packet(form, tuple(reports), packet.options)
@@ -278,10 +367,14 @@ def write_packet(
     """Write one package draft through the guarded workbook publisher."""
     form_path, output_path = Path(form_path), Path(output_path)
     paths = tuple(Path(path).absolute() for path in report_paths)
-    if any(output_path.resolve() == path.resolve() for path in paths):
-        raise ValueError("Draft output must be distinct from every input report")
     if type(packet_plan) is not PacketPlan or type(packet_plan.options) is not TransferOptions:
         raise ValueError("Invalid packet write proof")
+    output_path = packet_output_path(output_path, packet_plan.options)
+    transcriptions = tuple(Path(entry.transcription_path) for entry in packet_plan.options.raster_evidence)
+    if any(output_path.resolve() == path.resolve() for path in (form_path, *paths, *transcriptions)):
+        raise ValueError("Draft output must be distinct from every input")
+    if lexists(output_path):
+        raise FileExistsError(f"Output already exists: {output_path}")
     form = read_form3(form_path, reporting_groups=True)
     if form.sha256 != packet_plan.form_sha256:
         raise ValueError("Workbook changed during transfer; no draft was published")

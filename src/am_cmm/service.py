@@ -1,11 +1,11 @@
 """Deterministic scalar measurement policy and shared transfer entry point."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
-from os.path import lexists
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 import json
 import re
@@ -792,11 +792,61 @@ def plan_transfer(form, report, *, quality_decision=None):
                      tuple(unmatched + issues + warnings + notes), highlights=tuple(sorted(highlights)))
 
 
+def _is_raster_candidate(path):
+    import pdfplumber
+
+    try:
+        with pdfplumber.open(path) as pdf:
+            if pdf.doc.encryption is not None:
+                return False
+            has_images = False
+            for page in pdf.pages:
+                text = page.extract_text() or ""
+                if re.search(r"\bGEOPAK\b|^\s*Measurement Report\s*$", text, re.IGNORECASE | re.MULTILINE):
+                    return False
+                has_images |= bool(page.images)
+            return has_images
+    except Exception:
+        # Keep the original parser result when the document cannot be classified.
+        return False
+
+
+def load_package_report(path, options, *, evidence_dir=None):
+    """Keep structured input authoritative and inventory native raster profiles."""
+    from .image_report import parse_meas_pdf
+    from .packet_writer import _assert_report_digest, _read_digest, verify_raster_transcription
+    from .parser import parse_cmm
+
+    path = Path(path)
+    digest = _read_digest(path)
+    entry = next((item for item in options.raster_evidence if item.report_sha256 == digest), None)
+    transcription = verify_raster_transcription(entry) if entry is not None else None
+    structured = parse_cmm(path)
+    _assert_report_digest(path, digest, structured.sha256)
+    if (structured.records or structured.annotations or structured.identities or structured.units
+            or not _is_raster_candidate(path)):
+        if entry is None:
+            return structured
+        issue = "RASTER_PROFILE_CONFLICT: the PDF cannot use a raster transcription with this report profile."
+        return replace(structured, issues=(*structured.issues, issue))
+
+    report = parse_meas_pdf(path, transcription=transcription, evidence_dir=evidence_dir)
+    _assert_report_digest(path, digest, report.sha256)
+    if entry is not None:
+        verify_raster_transcription(entry)
+        for record in report.records:
+            if record.source_verified:
+                reviewed = json.loads(record.raw_text)["source_transcription"]
+                if reviewed["sha256"] != entry.transcription_sha256:
+                    raise ValueError("Raster transcription changed during transfer; no draft was published")
+    return report
+
+
 def transfer_package(form3_path, report_paths, output_path, *, options: "TransferOptions | None" = None) -> PacketOutcome:
     """Plan and save a reporting-group draft from the selected report package."""
     from .packet import plan_packet
     from .packet_models import TransferOptions
-    from .packet_writer import load_package_report, packet_coverage, write_packet
+    from .packet_writer import packet_coverage, write_packet
     from .workbook import read_form3
 
     form3_path, output_path = Path(form3_path), Path(output_path)
@@ -805,25 +855,25 @@ def transfer_package(form3_path, report_paths, output_path, *, options: "Transfe
     paths = tuple(map(Path, report_paths))
     if not paths:
         raise ValueError("Select at least one input report")
-    if any(output_path.resolve() == path.resolve() for path in (form3_path, *paths)):
-        raise ValueError("Output must be a new file, distinct from every input")
-    if lexists(output_path):
-        raise FileExistsError(f"Output already exists: {output_path}")
     options = TransferOptions() if options is None else options
     if type(options) is not TransferOptions:
         raise ValueError("Package transfer requires TransferOptions")
     form = read_form3(form3_path, reporting_groups=True)
-    reports = tuple(load_package_report(path, options) for path in paths)
+    test_only = form.test_only or options.draft_test_only
+    with TemporaryDirectory(prefix="am-cmm-sources-") as directory:
+        reports = tuple(load_package_report(path, options, evidence_dir=Path(directory)) for path in paths)
+    report_digests = tuple(report.sha256 for report in reports)
+    if any(entry.report_sha256 not in report_digests for entry in options.raster_evidence):
+        raise ValueError("Raster evidence report fingerprint does not match the input package")
     packet = plan_packet(form, reports, options)
-    saved = write_packet(form3_path, paths, packet, output_path,
-                         _report_digests=tuple(report.sha256 for report in reports))
+    saved = write_packet(form3_path, paths, packet, output_path, _report_digests=report_digests)
     counts = packet.coverage
     written = [decision for decision in packet.decisions if decision.rendered_value is not None and not packet.blocked]
     return PacketOutcome(
         output_path=saved,
         blocked=packet.blocked,
         messages=packet.issues + packet.warnings,
-        test_only=form.test_only or options.test_only,
+        test_only=test_only,
         coverage=packet_coverage(packet),
         review_count=counts.unresolved_targets + counts.source_absent_targets,
         transferred=counts.transferred_targets + counts.partial_targets,
