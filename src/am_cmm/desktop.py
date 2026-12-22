@@ -10,6 +10,7 @@ from threading import Thread
 
 from .packet_models import TransferOptions, load_transfer_options
 from .service import transfer
+from .guided import transfer_guided
 
 
 def _new_output(source, *, test_only=False):
@@ -137,6 +138,65 @@ def _format_outcome(outcome):
     ))
 
 
+def _ask_question(parent, question):
+    """Show a choice on the Tk thread; no option is accepted by default."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    dialog = tk.Toplevel(parent)
+    dialog.title(question.title)
+    dialog.transient(parent)
+    dialog.geometry("800x580")
+    dialog.minsize(640, 440)
+    dialog.columnconfigure(0, weight=1)
+    dialog.rowconfigure(1, weight=1)
+    ttk.Label(dialog, text=question.title, font=("TkDefaultFont", 13, "bold")).grid(
+        row=0, column=0, sticky="w", padx=18, pady=(16, 10))
+    detail = ttk.Frame(dialog)
+    detail.grid(row=1, column=0, sticky="nsew", padx=18)
+    detail.columnconfigure(0, weight=1)
+    detail.rowconfigure(0, weight=1)
+    scroll = ttk.Scrollbar(detail, orient="vertical")
+    text = tk.Text(detail, wrap="word", height=9, width=75, yscrollcommand=scroll.set)
+    text.insert("1.0", question.detail)
+    text.configure(state="disabled")
+    text.grid(row=0, column=0, sticky="nsew")
+    scroll.configure(command=text.yview)
+    scroll.grid(row=0, column=1, sticky="ns")
+    choice = tk.StringVar(value="__no_choice__")
+    result = [None]
+
+    def finish(value=None):
+        result[0] = value
+        dialog.destroy()
+
+    def accept():
+        if choice.get() in dict(question.choices):
+            finish(choice.get())
+
+    choices = ttk.Frame(dialog)
+    choices.grid(row=2, column=0, sticky="ew", padx=18, pady=10)
+    for row, (value, label) in enumerate(question.choices):
+        tk.Radiobutton(
+            choices, text=label, value=value, variable=choice, anchor="w",
+            justify="left", wraplength=710,
+            command=lambda: proceed.configure(state="normal"),
+        ).grid(row=row, column=0, sticky="w", pady=4)
+    actions = ttk.Frame(dialog)
+    actions.grid(row=3, column=0, sticky="e", padx=18, pady=(0, 16))
+    ttk.Button(actions, text="Cancel transfer", command=finish).grid(row=0, column=0, padx=8)
+    proceed = ttk.Button(actions, text="Continue", command=accept, state="disabled")
+    proceed.grid(row=0, column=1)
+    dialog.protocol("WM_DELETE_WINDOW", finish)
+    dialog.bind("<Escape>", lambda _event: finish())
+    dialog.bind("<Return>", lambda _event: accept())
+    dialog.wait_visibility()
+    dialog.grab_set()
+    dialog.focus_set()
+    parent.wait_window(dialog)
+    return result[0]
+
+
 def run():
     # Deferred import keeps the CLI usable on headless Python installations.
     import tkinter as tk
@@ -144,86 +204,48 @@ def run():
 
     root = tk.Tk()
     root.title("CMM to FAIR — draft transfer")
-    root.minsize(840, 610)
+    root.minsize(840, 480)
     root.columnconfigure(0, weight=1)
     root.rowconfigure(0, weight=1)
     frame = ttk.Frame(root, padding=18)
     frame.grid(sticky="nsew")
     frame.columnconfigure(1, weight=1)
-    frame.rowconfigure(8, weight=1)
+    frame.rowconfigure(4, weight=1)
     ttk.Label(frame, text="Transfer CMM results to a draft Form 3", font=("TkDefaultFont", 14, "bold")).grid(
-        row=0, column=0, columnspan=4, sticky="w", pady=(0, 14))
-    workbook, report_display, profile = tk.StringVar(), tk.StringVar(), tk.StringVar()
-    article, reference = tk.StringVar(), tk.StringVar()
-    pairing, units, slots, magnitude, test_only = (tk.BooleanVar() for _ in range(5))
+        row=0, column=0, columnspan=3, sticky="w", pady=(0, 14))
+    workbook, report_display = tk.StringVar(), tk.StringVar()
     events = Queue()
-    state = {"busy": False, "output": None, "reports": ()}
+    state = {"busy": False, "output": None, "reports": (), "dialog_error": None}
     controls = []
 
-    def reset_input_decisions():
-        profile.set("")
-        article.set("")
-        reference.set("")
-        for decision in (pairing, units, slots, magnitude, test_only):
-            decision.set(False)
-
-    def select_file(variable, suffix, title):
-        path = filedialog.askopenfilename(
-            parent=root, title=title, filetypes=[(suffix.upper() + " files", "*." + suffix)],
-        )
-        if path and path != variable.get():
-            if variable is workbook:
-                reset_input_decisions()
-            variable.set(path)
+    def select_workbook():
+        path = filedialog.askopenfilename(parent=root, title="Form 3 workbook", filetypes=[("XLSX files", "*.xlsx")])
+        if path:
+            workbook.set(path)
 
     def select_reports():
         paths = filedialog.askopenfilenames(parent=root, title="CMM reports", filetypes=[("PDF files", "*.pdf")])
-        if paths and paths != state["reports"]:
-            reset_input_decisions()
-            state["reports"] = paths
+        if paths:
+            state["reports"] = tuple(paths)
             report_display.set(", ".join(Path(path).name for path in paths))
 
     for row, label, variable, choose in (
-        (1, "Form 3 workbook", workbook, lambda: select_file(workbook, "xlsx", "Form 3 workbook")),
+        (1, "Form 3 workbook", workbook, select_workbook),
         (2, "CMM reports", report_display, select_reports),
-        (3, "Transfer options (optional)", profile, lambda: select_file(profile, "json", "Transfer options")),
     ):
         ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=5)
         ttk.Entry(frame, textvariable=variable, state="readonly").grid(row=row, column=1, sticky="ew", pady=5)
         button = ttk.Button(frame, text="Choose…", command=choose)
         button.grid(row=row, column=2, padx=(10, 0), pady=5)
         controls.append(button)
-    clear = ttk.Button(frame, text="Clear", command=lambda: profile.set(""))
-    clear.grid(row=3, column=3, padx=(8, 0), pady=5)
-    controls.append(clear)
-
-    for row, label, variable in ((4, "Article", article), (6, "Decision reference (optional)", reference)):
-        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=5)
-        entry = ttk.Entry(frame, textvariable=variable)
-        entry.grid(row=row, column=1, sticky="ew", pady=5)
-        controls.append(entry)
-    ttk.Label(frame, text="For multiple articles, enter one labelled report serial or an article name from the options file.").grid(
-        row=5, column=0, columnspan=4, sticky="w", pady=(0, 5),
-    )
-    decisions = ttk.Frame(frame)
-    decisions.grid(row=7, column=0, columnspan=4, sticky="w", pady=(8, 0))
-    for index, (label, variable) in enumerate((
-        ("Confirm the workbook and reports belong together", pairing),
-        ("Use mm where units are absent", units),
-        ("Confirm repeated readings use reporting slots", slots),
-        ("Use positive size for signed scalar lengths", magnitude),
-        ("Label the draft TEST ONLY", test_only),
-    )):
-        checkbox = ttk.Checkbutton(decisions, text=label, variable=variable)
-        checkbox.grid(row=index // 2, column=index % 2, sticky="w", padx=(0, 18), pady=3)
-        controls.append(checkbox)
-
+    ttk.Label(frame, text="Click Transfer results. The app will ask about missing information before saving.").grid(
+        row=3, column=0, columnspan=3, sticky="w", pady=(8, 4))
     status_frame = ttk.Frame(frame)
-    status_frame.grid(row=8, column=0, columnspan=4, sticky="nsew", pady=12)
+    status_frame.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=12)
     status_frame.columnconfigure(0, weight=1)
     status_frame.rowconfigure(0, weight=1)
     scroll = ttk.Scrollbar(status_frame, orient="vertical")
-    status = tk.Text(status_frame, height=10, wrap="word", state="disabled", width=85, yscrollcommand=scroll.set)
+    status = tk.Text(status_frame, height=11, wrap="word", state="disabled", width=85, yscrollcommand=scroll.set)
     status.grid(row=0, column=0, sticky="nsew")
     scroll.configure(command=status.yview)
     scroll.grid(row=0, column=1, sticky="ns")
@@ -234,62 +256,71 @@ def run():
         status.insert("end", text)
         status.configure(state="disabled")
 
-    def update(*_):
-        transfer_button.configure(
-            state="normal" if workbook.get() and state["reports"] and not state["busy"] else "disabled",
-        )
+    def update():
+        transfer_button.configure(state="normal" if workbook.get() and state["reports"] and not state["busy"] else "disabled")
 
     def input_changed(*_):
         if state["output"] is not None:
-            show("File selection changed. Transfer results to prepare a new draft.")
+            show("File selection changed. Transfer results to check these inputs and prepare a new draft.")
         state["output"] = None
         open_button.configure(state="disabled")
         update()
 
-    def work(form_path, report_paths, profile_path, overrides):
+    def ask_worker(question):
+        replies = Queue()
+        events.put(("question", question, replies))
+        return replies.get()
+
+    def work(form_path, report_paths):
         try:
-            options = _options_with_overrides(profile_path, fallback_reference="Desktop selections", **overrides)
-            events.put((transfer_with_options(form_path, report_paths, options=options), None))
+            result = transfer_guided(form_path, report_paths, ask_worker)
+            events.put(("done", result, None))
         except Exception as error:
-            events.put((None, str(error)))
+            events.put(("done", None, str(error)))
 
     def start():
-        state.update(busy=True, output=None)
+        if state["busy"]:
+            return
+        state.update(busy=True, output=None, dialog_error=None)
         open_button.configure(state="disabled")
         for control in controls:
             control.state(["disabled"])
         update()
-        show("Checking the files and preparing a new draft…")
-        overrides = {
-            "selected_article": article.get().strip() or None,
-            "reference": reference.get().strip() or None,
-            "pairing_confirmed": pairing.get() or None,
-            "dimensional_units": "mm" if units.get() else None,
-            "reporting_slots": slots.get() or None,
-            "scalar_magnitude": magnitude.get() or None,
-            "test_only": test_only.get() or None,
-        }
-        args = (Path(workbook.get()), state["reports"], profile.get() or None, overrides)
-        Thread(target=work, args=args, daemon=True).start()
+        show("Checking the selected files. Any missing facts or saved rules will appear in a confirmation window…")
+        Thread(target=work, args=(Path(workbook.get()), state["reports"]), daemon=True).start()
         root.after(100, poll)
 
     def poll():
         try:
-            outcome, error = events.get_nowait()
+            kind, result, extra = events.get_nowait()
         except Empty:
+            root.after(100, poll)
+            return
+        if kind == "question":
+            try:
+                answer = _ask_question(root, result)
+            except Exception as error:
+                answer = None
+                state["dialog_error"] = str(error)
+            extra.put(answer)
             root.after(100, poll)
             return
         state["busy"] = False
         for control in controls:
             control.state(["!disabled"])
         update()
-        if error:
-            show("No draft published. " + error)
-            return
-        state["output"] = outcome.output_path
-        if outcome.output_path is not None:
-            open_button.configure(state="normal")
-        show(_format_outcome(outcome))
+        if extra:
+            show("No draft published. " + extra)
+        elif result is None:
+            if state["dialog_error"]:
+                show("No draft saved. The confirmation window could not be displayed: " + state["dialog_error"])
+            else:
+                show("Transfer cancelled. No draft was saved. Select the files and try again when ready.")
+        else:
+            state["output"] = result.output_path
+            if result.output_path is not None:
+                open_button.configure(state="normal")
+            show(_format_outcome(result))
 
     def open_draft():
         if state["output"] is None:
@@ -300,10 +331,10 @@ def run():
             messagebox.showerror("Could not open draft", str(error), parent=root)
 
     transfer_button = ttk.Button(frame, text="Transfer results", command=start, state="disabled")
-    transfer_button.grid(row=9, column=1, sticky="w")
+    transfer_button.grid(row=5, column=1, sticky="w")
     open_button = ttk.Button(frame, text="Open draft", command=open_draft, state="disabled")
-    open_button.grid(row=9, column=2)
-    for selection in (workbook, report_display, profile):
+    open_button.grid(row=5, column=2)
+    for selection in (workbook, report_display):
         selection.trace_add("write", input_changed)
-    show("Select a partially populated Form 3 XLSX and one or more GEOPAK PDFs.")
+    show("Select the populated Form 3 and its CMM reports, then click Transfer results. Your originals stay unchanged.")
     root.mainloop()
