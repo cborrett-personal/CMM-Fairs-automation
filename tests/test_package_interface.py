@@ -5,7 +5,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 from openpyxl import load_workbook
@@ -248,102 +247,72 @@ def test_legacy_cli_retains_strict_ambiguity_and_rejects_package_controls(tmp_pa
     assert not rejected.exists()
 
 
-@pytest.mark.parametrize("changed_row", [1, 2, 3], ids=["workbook", "reports", "options-file"])
-def test_desktop_input_change_invalidates_previous_draft(monkeypatch, tmp_path, changed_row):
-    """Drive the picker and transfer callbacks without a Tk display."""
+@pytest.mark.parametrize("dialog_error", [False, True], ids=["transfer", "dialog-error"])
+@pytest.mark.parametrize("changed_row", [1, 2], ids=["workbook", "reports"])
+def test_two_picker_desktop_confirms_in_app_writes_and_invalidates_open(monkeypatch, tmp_path, changed_row, dialog_error):
+    """Use the real worker/controller/writer; fake only native Tk and OS opening."""
+    import threading
+    import time
+    from collections import deque
+
     class Variable:
-        def __init__(self, value):
-            self.value = value
-            self.callbacks = []
+        def __init__(self, value=""):
+            self.value=value;self.callbacks=[]
+        def get(self):return self.value
+        def set(self,value):
+            self.value=value
+            for callback in self.callbacks:callback()
+        def trace_add(self,_mode,callback):self.callbacks.append(callback)
 
-        def get(self):
-            return self.value
+    def missing(_,sheet):sheet["B3"]=None;sheet["B6"]=None
+    form=make_workbook(tmp_path/"job.xlsx",mutate=missing)
+    report=make_pdf(tmp_path/"report.pdf")
+    tk=Mock();buttons=[];pending=deque();asked=[]
+    def make_button(_parent,*,text,command,**kwargs):
+        widget=Mock();buttons.append((text,command,widget));return widget
+    tk.StringVar.side_effect=lambda **kw:Variable(kw.get("value",""))
+    tk.ttk.Button.side_effect=make_button
+    tk.Tk.return_value.after.side_effect=lambda _delay,callback:pending.append(callback)
+    monkeypatch.setitem(sys.modules,"tkinter",tk)
+    monkeypatch.setenv("AM_CMM_DECISION_STORE",str(tmp_path/"rules"))
+    main_thread=threading.get_ident()
+    def ask(root,question):
+        assert threading.get_ident()==main_thread
+        asked.append(question.key)
+        if dialog_error:raise RuntimeError("Synthetic dialog could not be shown")
+        return {"pairing":"confirm","units":"mm"}[question.key]
+    monkeypatch.setattr(desktop,"_ask_question",ask,raising=False)
+    opened=[];monkeypatch.setattr(desktop,"open_file",lambda path:opened.append(path))
 
-        def set(self, value):
-            self.value = value
-            for callback in self.callbacks:
-                callback()
-
-        def trace_add(self, _mode, callback):
-            self.callbacks.append(callback)
-
-    buttons = []
-    entries = []
-    tk = Mock()
-
-    def make_button(_parent, *, text, command, **_kwargs):
-        widget = Mock()
-        buttons.append((text, command, widget))
-        return widget
-
-    def make_entry(_parent, *, textvariable, **_kwargs):
-        widget = Mock()
-        entries.append((textvariable, widget))
-        return widget
-
-    def picker(row, selection):
-        tk.filedialog.askopenfilename.return_value = selection
-        tk.filedialog.askopenfilenames.return_value = selection
-        _, command, _ = next(
-            item for item in buttons if item[0] == "Choose…" and item[2].grid.call_args.kwargs["row"] == row
-        )
-        command()
-
-    def button(label):
-        return next((command, widget) for text, command, widget in buttons if text == label)
-
-    def entry(row):
-        return next(variable for variable, widget in entries if widget.grid.call_args.kwargs["row"] == row)
-
-    tk.StringVar.side_effect = lambda: Variable("")
-    tk.BooleanVar.side_effect = lambda: Variable(False)
-    tk.ttk.Button.side_effect = make_button
-    tk.ttk.Entry.side_effect = make_entry
-    root = tk.Tk.return_value
-    root.after.side_effect = lambda _delay, callback: callback()
-    monkeypatch.setitem(sys.modules, "tkinter", tk)
-    monkeypatch.setattr(desktop, "Thread", lambda *, target, args, daemon: SimpleNamespace(start=lambda: target(*args)))
-    transfer = Mock(return_value=SimpleNamespace(output_path=tmp_path / "previous-draft.xlsx"))
-    monkeypatch.setattr(desktop, "transfer_with_options", transfer)
-    monkeypatch.setattr(desktop, "_format_outcome", Mock(return_value="Draft saved."))
-    open_file = Mock()
-    monkeypatch.setattr(desktop, "open_file", open_file)
-
-    original_profile = tmp_path / "profile.json"
-    original_profile.write_text('{"pairing_confirmed": true, "reporting_slots": true}', encoding="utf-8")
-    replacement_profile = tmp_path / "replacement.json"
-    replacement_profile.write_text("{}", encoding="utf-8")
-
+    def picker(row,selection):
+        tk.filedialog.askopenfilename.return_value=selection
+        tk.filedialog.askopenfilenames.return_value=selection
+        next(command for label,command,widget in buttons if label=="Choose…" and widget.grid.call_args.kwargs["row"]==row)()
+    def button(label):return next((command,widget) for text,command,widget in buttons if text==label)
     def interact():
-        picker(1, str(tmp_path / "job.xlsx"))
-        picker(2, (str(tmp_path / "report.pdf"),))
-        picker(3, str(original_profile))
-        entry(4).set("701")
-        start_transfer, _ = button("Transfer results")
-        start_transfer()
-        original_options = transfer.call_args.kwargs["options"]
-        assert original_options.pairing_confirmed and original_options.reporting_slots
-        open_command, open_widget = button("Open draft")
-        open_widget.configure.assert_called_with(state="normal")
-        open_command()
-        open_file.assert_called_once_with(tmp_path / "previous-draft.xlsx")
-        open_file.reset_mock()
-
-        replacements = {
-            1: str(tmp_path / "next-job.xlsx"),
-            2: (str(tmp_path / "next-report.pdf"),),
-            3: str(replacement_profile),
-        }
-        picker(changed_row, replacements[changed_row])
-        assert entry(3).get() == (str(replacement_profile) if changed_row == 3 else "")
-        if changed_row in (1, 2):
-            assert entry(4).get() == ""
-        open_widget.configure.assert_called_with(state="disabled")
-        open_command()
-        open_file.assert_not_called()
-        start_transfer()
-        current_options = transfer.call_args.kwargs["options"]
-        assert not current_options.pairing_confirmed and not current_options.reporting_slots
-
-    root.mainloop.side_effect = interact
+        assert len([label for label,_,_ in buttons if label=="Choose…"])==2
+        picker(1,str(form));picker(2,(str(report),))
+        start,transfer_widget=button("Transfer results");open_draft,open_widget=button("Open draft")
+        start();deadline=time.monotonic()+10
+        while not(transfer_widget.configure.call_args and transfer_widget.configure.call_args.kwargs.get("state")=="normal"):
+            assert time.monotonic()<deadline,"Desktop worker did not publish a result"
+            if pending:pending.popleft()()
+            time.sleep(.001)
+        if dialog_error:
+            assert list(tmp_path.glob("*draft*"))==[]
+            assert "Synthetic dialog could not be shown" in tk.Text.return_value.insert.call_args.args[1]
+            return
+        open_draft()
+        assert len(opened)==1 and asked==["pairing","units"]
+        assert _saved(opened[0],"G17","J17")==("10.0042","CMM")
+        assert _saved(form,"G17","J17")== (None,None)
+        if changed_row==1:
+            replacement=make_workbook(tmp_path/"next.xlsx")
+            picker(1,str(replacement))
+        else:
+            replacement=make_pdf(tmp_path/"next.pdf")
+            picker(2,(str(replacement),))
+        assert open_widget.configure.call_args.kwargs["state"]=="disabled"
+        open_draft();assert len(opened)==1
+    tk.Tk.return_value.mainloop.side_effect=interact
     desktop.run()
