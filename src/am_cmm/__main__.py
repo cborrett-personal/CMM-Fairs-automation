@@ -34,7 +34,7 @@ def main(argv=None):
 
             run()
             return 0
-        from .desktop import _format_outcome, _options_with_overrides, transfer_with_options, transfer_with_record
+        from .desktop import _format_outcome, _options_with_overrides, transfer_automatic, transfer_with_options, transfer_with_record
 
         overrides = {
             "selected_article": args.article,
@@ -46,8 +46,11 @@ def main(argv=None):
             "reference": args.decision_reference,
         }
         if not (args.legacy_strict or args.quality_decision):
-            options = _options_with_overrides(args.options, fallback_reference="Command-line options", **overrides)
-            outcome = transfer_with_options(args.form3, tuple(args.report), args.output, options=options)
+            if args.options is None and all(value is None for value in overrides.values()):
+                outcome = transfer_automatic(args.form3, tuple(args.report), output_path=args.output)
+            else:
+                options = _options_with_overrides(args.options, fallback_reference="Command-line options", **overrides)
+                outcome = transfer_with_options(args.form3, tuple(args.report), args.output, options=options)
             print(_format_outcome(outcome))
             return 2 if outcome.blocked else 0
 

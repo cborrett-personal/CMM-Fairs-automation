@@ -247,11 +247,10 @@ def test_legacy_cli_retains_strict_ambiguity_and_rejects_package_controls(tmp_pa
     assert not rejected.exists()
 
 
-@pytest.mark.parametrize("dialog_error", [False, True], ids=["transfer", "dialog-error"])
+@pytest.mark.parametrize("mode", ["approved", "review", "error"])
 @pytest.mark.parametrize("changed_row", [1, 2], ids=["workbook", "reports"])
-def test_two_picker_desktop_confirms_in_app_writes_and_invalidates_open(monkeypatch, tmp_path, changed_row, dialog_error):
+def test_two_picker_desktop_runs_without_questions_and_invalidates_open(monkeypatch, tmp_path, changed_row, mode):
     """Use the real worker/controller/writer; fake only native Tk and OS opening."""
-    import threading
     import time
     from collections import deque
 
@@ -267,7 +266,7 @@ def test_two_picker_desktop_confirms_in_app_writes_and_invalidates_open(monkeypa
     def missing(_,sheet):sheet["B3"]=None;sheet["B6"]=None
     form=make_workbook(tmp_path/"job.xlsx",mutate=missing)
     report=make_pdf(tmp_path/"report.pdf")
-    tk=Mock();buttons=[];pending=deque();asked=[]
+    tk=Mock();buttons=[];pending=deque()
     def make_button(_parent,*,text,command,**kwargs):
         widget=Mock();buttons.append((text,command,widget));return widget
     tk.StringVar.side_effect=lambda **kw:Variable(kw.get("value",""))
@@ -275,12 +274,16 @@ def test_two_picker_desktop_confirms_in_app_writes_and_invalidates_open(monkeypa
     tk.Tk.return_value.after.side_effect=lambda _delay,callback:pending.append(callback)
     monkeypatch.setitem(sys.modules,"tkinter",tk)
     monkeypatch.setenv("AM_CMM_DECISION_STORE",str(tmp_path/"rules"))
-    main_thread=threading.get_ident()
-    def ask(root,question):
-        assert threading.get_ident()==main_thread
-        asked.append(question.key)
-        if dialog_error:raise RuntimeError("Synthetic dialog could not be shown")
-        return {"pairing":"confirm","units":"mm"}[question.key]
+    if mode=="approved":
+        from hashlib import sha256
+        from am_cmm.guided import register_local_rule
+        options=TransferOptions(pairing_confirmed=True,dimensional_units="mm",test_only=True,
+            reference="SYN-DESKTOP-AUTO",workbook_sha256=sha256(form.read_bytes()).hexdigest(),
+            report_sha256s=(sha256(report.read_bytes()).hexdigest(),))
+        register_local_rule(form,(report,),options,label="Checked synthetic job",store_dir=tmp_path/"rules")
+    if mode=="error":report.unlink()
+    def ask(*_):pytest.fail("Automatic desktop must not display a question")
+    tk.Toplevel.side_effect=ask
     monkeypatch.setattr(desktop,"_ask_question",ask,raising=False)
     opened=[];monkeypatch.setattr(desktop,"open_file",lambda path:opened.append(path))
 
@@ -298,13 +301,15 @@ def test_two_picker_desktop_confirms_in_app_writes_and_invalidates_open(monkeypa
             assert time.monotonic()<deadline,"Desktop worker did not publish a result"
             if pending:pending.popleft()()
             time.sleep(.001)
-        if dialog_error:
+        if mode=="error":
             assert list(tmp_path.glob("*draft*"))==[]
-            assert "Synthetic dialog could not be shown" in tk.Text.return_value.insert.call_args.args[1]
+            assert "No draft published" in tk.Text.return_value.insert.call_args.args[1]
             return
         open_draft()
-        assert len(opened)==1 and asked==["pairing","units"]
-        assert _saved(opened[0],"G17","J17")==("10.0042","CMM")
+        assert len(opened)==1
+        assert _saved(opened[0],"G17","J17") == (("10.0042","CMM") if mode=="approved" else (None,None))
+        if mode=="review":
+            assert "Zero measurement writes" in tk.Text.return_value.insert.call_args.args[1]
         assert _saved(form,"G17","J17")== (None,None)
         if changed_row==1:
             replacement=make_workbook(tmp_path/"next.xlsx")

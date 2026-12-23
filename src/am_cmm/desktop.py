@@ -10,7 +10,7 @@ from threading import Thread
 
 from .packet_models import TransferOptions, load_transfer_options
 from .service import transfer
-from .guided import transfer_guided
+from .guided import transfer_automatic, transfer_guided
 
 
 def _new_output(source, *, test_only=False):
@@ -140,65 +140,6 @@ def _format_outcome(outcome):
     ))
 
 
-def _ask_question(parent, question):
-    """Show a choice on the Tk thread; no option is accepted by default."""
-    import tkinter as tk
-    from tkinter import ttk
-
-    dialog = tk.Toplevel(parent)
-    dialog.title(question.title)
-    dialog.transient(parent)
-    dialog.geometry("800x580")
-    dialog.minsize(640, 440)
-    dialog.columnconfigure(0, weight=1)
-    dialog.rowconfigure(1, weight=1)
-    ttk.Label(dialog, text=question.title, font=("TkDefaultFont", 13, "bold")).grid(
-        row=0, column=0, sticky="w", padx=18, pady=(16, 10))
-    detail = ttk.Frame(dialog)
-    detail.grid(row=1, column=0, sticky="nsew", padx=18)
-    detail.columnconfigure(0, weight=1)
-    detail.rowconfigure(0, weight=1)
-    scroll = ttk.Scrollbar(detail, orient="vertical")
-    text = tk.Text(detail, wrap="word", height=9, width=75, yscrollcommand=scroll.set)
-    text.insert("1.0", question.detail)
-    text.configure(state="disabled")
-    text.grid(row=0, column=0, sticky="nsew")
-    scroll.configure(command=text.yview)
-    scroll.grid(row=0, column=1, sticky="ns")
-    choice = tk.StringVar(value="__no_choice__")
-    result = [None]
-
-    def finish(value=None):
-        result[0] = value
-        dialog.destroy()
-
-    def accept():
-        if choice.get() in dict(question.choices):
-            finish(choice.get())
-
-    choices = ttk.Frame(dialog)
-    choices.grid(row=2, column=0, sticky="ew", padx=18, pady=10)
-    for row, (value, label) in enumerate(question.choices):
-        tk.Radiobutton(
-            choices, text=label, value=value, variable=choice, anchor="w",
-            justify="left", wraplength=710,
-            command=lambda: proceed.configure(state="normal"),
-        ).grid(row=row, column=0, sticky="w", pady=4)
-    actions = ttk.Frame(dialog)
-    actions.grid(row=3, column=0, sticky="e", padx=18, pady=(0, 16))
-    ttk.Button(actions, text="Cancel transfer", command=finish).grid(row=0, column=0, padx=8)
-    proceed = ttk.Button(actions, text="Continue", command=accept, state="disabled")
-    proceed.grid(row=0, column=1)
-    dialog.protocol("WM_DELETE_WINDOW", finish)
-    dialog.bind("<Escape>", lambda _event: finish())
-    dialog.bind("<Return>", lambda _event: accept())
-    dialog.wait_visibility()
-    dialog.grab_set()
-    dialog.focus_set()
-    parent.wait_window(dialog)
-    return result[0]
-
-
 def run():
     # Deferred import keeps the CLI usable on headless Python installations.
     import tkinter as tk
@@ -217,7 +158,7 @@ def run():
         row=0, column=0, columnspan=3, sticky="w", pady=(0, 14))
     workbook, report_display = tk.StringVar(), tk.StringVar()
     events = Queue()
-    state = {"busy": False, "output": None, "reports": (), "dialog_error": None}
+    state = {"busy": False, "output": None, "reports": ()}
     controls = []
 
     def select_workbook():
@@ -240,7 +181,7 @@ def run():
         button = ttk.Button(frame, text="Choose…", command=choose)
         button.grid(row=row, column=2, padx=(10, 0), pady=5)
         controls.append(button)
-    ttk.Label(frame, text="Click Transfer results. The app will ask about missing information before saving.").grid(
+    ttk.Label(frame, text="Approved rules apply automatically. Unresolved measurements stay in CMM Review.").grid(
         row=3, column=0, columnspan=3, sticky="w", pady=(8, 4))
     status_frame = ttk.Frame(frame)
     status_frame.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=12)
@@ -268,43 +209,29 @@ def run():
         open_button.configure(state="disabled")
         update()
 
-    def ask_worker(question):
-        replies = Queue()
-        events.put(("question", question, replies))
-        return replies.get()
-
     def work(form_path, report_paths):
         try:
-            result = transfer_guided(form_path, report_paths, ask_worker)
-            events.put(("done", result, None))
+            result = transfer_automatic(form_path, report_paths)
+            events.put((result, None))
         except Exception as error:
-            events.put(("done", None, str(error)))
+            events.put((None, str(error)))
 
     def start():
         if state["busy"]:
             return
-        state.update(busy=True, output=None, dialog_error=None)
+        state.update(busy=True, output=None)
         open_button.configure(state="disabled")
         for control in controls:
             control.state(["disabled"])
         update()
-        show("Checking the selected files. Any missing facts or saved rules will appear in a confirmation window…")
+        show("Checking the selected files and applying approved rules. Unresolved cases will be recorded in CMM Review…")
         Thread(target=work, args=(Path(workbook.get()), state["reports"]), daemon=True).start()
         root.after(100, poll)
 
     def poll():
         try:
-            kind, result, extra = events.get_nowait()
+            result, extra = events.get_nowait()
         except Empty:
-            root.after(100, poll)
-            return
-        if kind == "question":
-            try:
-                answer = _ask_question(root, result)
-            except Exception as error:
-                answer = None
-                state["dialog_error"] = str(error)
-            extra.put(answer)
             root.after(100, poll)
             return
         state["busy"] = False
@@ -313,11 +240,6 @@ def run():
         update()
         if extra:
             show("No draft published. " + extra)
-        elif result is None:
-            if state["dialog_error"]:
-                show("No draft saved. The confirmation window could not be displayed: " + state["dialog_error"])
-            else:
-                show("Transfer cancelled. No draft was saved. Select the files and try again when ready.")
         else:
             state["output"] = result.output_path
             if result.output_path is not None:

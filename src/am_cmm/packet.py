@@ -134,7 +134,8 @@ def _active_article(form, reports, options, issues, warnings):
     assignments = {key: mappings.get(key, value or fallback) for key, value in identities.items()}
     article = options.selected_article
     if not article:
-        article = next(iter(known)) if len(known) == 1 else fallback if not known else ""
+        article = (workbook_serial if workbook_serial in known else
+                   next(iter(known)) if len(known) == 1 else fallback if not known else "")
     if not article or article not in assignments.values():
         issues.append("ARTICLE_SELECTION_REQUIRED: choose an article present in the package")
     active = [report for report in reports if article and assignments[report.sha256] == article]

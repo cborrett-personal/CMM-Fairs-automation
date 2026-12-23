@@ -1,4 +1,4 @@
-"""Local, typed questions between selecting inputs and the existing transfer service.
+"""Private checked rules for automatic transfer and engineering callbacks.
 
 Saved rules are private application data, never inferred from nearby documents.
 They can be rebound only to the same report content and semantic Form 3 inputs.
@@ -169,6 +169,47 @@ def transfer_guided(form_path, report_paths, ask, *, store_dir=None, output_path
         return _transfer_guided(form_path, report_paths, ask, store_dir, output_path)
     except _Cancelled:
         return None
+
+
+def transfer_automatic(form_path, report_paths, *, store_dir=None, output_path=None):
+    """Apply uniquely matching checked rules, without requesting new decisions.
+
+    Unresolved facts remain ordinary planner holds. The service always saves a
+    review-only draft for supported workbooks whose global checks are blocked.
+    """
+    from .desktop import transfer_with_options
+
+    form_path = Path(form_path)
+    paths = (Path(report_paths),) if isinstance(report_paths, (str, Path)) else tuple(map(Path, report_paths))
+    if not paths:
+        raise ValueError('Select at least one report')
+    form = read_form3(form_path, reporting_groups=True)
+    before = {path: _digest(path) for path in (form_path, *paths)}
+    if form.sha256 != before[form_path]:
+        raise ValueError('The selected workbook changed during preparation; select it again.')
+    hashes = tuple(sorted({before[path] for path in paths}))
+    directory = Path(store_dir) if store_dir is not None else default_store_dir()
+    saved, warnings = _saved_rules(form, hashes, directory)
+    # Labels and approval references can differ without changing a decision.
+    # Never combine distinct records or choose a convention by file order.
+    effective = {_json(asdict(replace(record, reference=''))) for _, _, record in saved}
+    options = TransferOptions()
+    if len(effective) == 1:
+        options = saved[0][2]
+        applied = ', '.join(key + ' (' + label + ')' for key, label, _ in saved)
+        resolution = 'AUTOMATIC_RULE_APPLIED: ' + applied
+    elif effective:
+        resolution = ('SAVED_RULES_AMBIGUOUS: competing checked decisions; no saved rule applied. '
+                      'Only independently established baseline matches may transfer. Candidates: '
+                      + ', '.join(key + ' (' + label + ')' for key, label, _ in saved))
+    else:
+        resolution = 'AUTOMATIC_BASELINE: no applicable saved rule; unresolved facts remain in CMM Review.'
+    options = replace(options, workbook_sha256=form.sha256, report_sha256s=hashes,
+                      reference=' | '.join(filter(None, (options.reference, resolution, *warnings))))
+    if any(_digest(path) != value for path, value in before.items()):
+        raise ValueError('The selected input files changed during automatic preparation. Select them again and restart.')
+    return transfer_with_options(form_path, paths, output_path, options=options)
+
 
 def _transfer_guided(form_path, report_paths, ask, store_dir, output_path):
     from .desktop import transfer_with_options
