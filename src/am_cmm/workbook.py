@@ -124,6 +124,7 @@ class Target:
     characteristic_evidence: str = ''
     shared_tooling: bool = False
     shared_results: bool = False
+    requirement_format: str = ''
 
 
 def inspection_fields(target):
@@ -339,6 +340,17 @@ def _related_path(parent, relationship):
     return path
 
 
+def _format_definition(node):
+    """Namespace-aware font meaning, independent of XML prefixes/table order."""
+    attributes = sorted((a.namespaceURI or '', a.localName, a.value)
+                        for a in node.attributes.values() if a.namespaceURI != 'http://www.w3.org/2000/xmlns/')
+    children = sorted(_format_definition(child) for child in _elements(node))
+    text = ''.join(child.data for child in node.childNodes
+                   if child.nodeType in {Node.TEXT_NODE, Node.CDATA_SECTION_NODE}
+                   and (child.data.strip() or node.localName == 't'))
+    return node.namespaceURI or '', node.localName, attributes, children, text
+
+
 class _Package:
     def __init__(self, archive):
         files = archive.infolist()
@@ -368,7 +380,9 @@ class _Package:
         strings = []
         self.number_formats = [0]
         self.style_fonts = ['']
+        self.style_font_definitions = ['']
         self.rich_strings = set()
+        self.rich_string_definitions = {}
         self.dxf_display_changes = []
         self.styles_root = self.styles_path = None
         for rel in relationships:
@@ -378,6 +392,10 @@ class _Package:
                 entries = _elements(node, 'si')
                 strings = [_excel_text(entry) for entry in entries]
                 self.rich_strings = {index for index, entry in enumerate(entries) if _first(entry, 'r') is not None}
+                self.rich_string_definitions = {
+                    index: [_format_definition(child) for child in _elements(entries[index])]
+                    for index in self.rich_strings
+                }
             elif kind == f'{_DOC_REL}/styles':
                 if self.styles_root is not None:
                     raise ValueError('Multiple XLSX style parts are unsupported')
@@ -413,10 +431,14 @@ class _Package:
                     names = [name.getAttribute('val') if (name := _first(font, 'name')) is not None else ''
                              for font in fonts]
                     self.style_fonts = []
+                    self.style_font_definitions = []
                     for style in styles:
                         index = int(style.getAttribute('fontId') or 0)
                         applies_font = style.getAttribute('applyFont').casefold() not in {'0', 'false'}
                         self.style_fonts.append(names[index] if applies_font and 0 <= index < len(names) else '')
+                        definition = _format_definition(fonts[index]) if self.style_fonts[-1] else None
+                        self.style_font_definitions.append(
+                            sha256(json.dumps(definition, ensure_ascii=True).encode()).hexdigest() if definition else '')
         self.worksheet_list = _first_required(self.workbook, 'sheets')
         self.sheet_nodes = _elements(self.worksheet_list, 'sheet')
         self.sheets = {}
@@ -720,6 +742,24 @@ def _numeric_requirement(package, sheet, point):
     return text, evidence, ''
 
 
+def _requirement_format(package, sheet, point):
+    style = _effective_style(sheet, point)
+    if not (0 <= style < len(package.number_formats) and package.number_formats[style] in {0, 49}
+            and package.style_font_definitions[style]):
+        return ''
+    cell = sheet.cells.get(point)
+    rich = None
+    if cell is not None:
+        if cell.getAttribute('t') == 's':
+            raw = _text(_first(cell, 'v'))
+            if not raw:
+                return ''
+            rich = package.rich_string_definitions.get(int(raw))
+        elif _first(_first(cell, 'is'), 'r') is not None:
+            rich = [_format_definition(child) for child in _elements(_first(cell, 'is'))]
+    return json.dumps((package.number_formats[style], package.style_font_definitions[style], rich))
+
+
 def _requirement(package, sheet, point, type_label):
     cell = sheet.cells.get(point)
     style = _effective_style(sheet, point)
@@ -925,6 +965,7 @@ def _targets(package, sheet, header, columns, *, reporting_groups=False):
             _address(points['results']), _address(points['tooling']), result, result is not None,
             '' if tooling is None else str(tooling), tooling is not None, ' | '.join(issues_for_row), requirement_evidence,
             raw_char_no=raw_char_no, characteristic_evidence=characteristic_evidence,
+            requirement_format=_requirement_format(package, sheet, points['requirement']),
         ))
         characteristic_rows.append(row)
     for point in sorted(formula_char_cells):
