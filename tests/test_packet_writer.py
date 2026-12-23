@@ -184,16 +184,17 @@ def test_saved_packet_keeps_source_parts_and_traces_lists_and_manual_values(tmp_
                                      options=TransferOptions(pairing_confirmed=True, test_only=True))
 
     assert not draft.blocked and draft.test_only
-    assert draft.transferred == 4
-    assert draft.kept_existing == 3
-    assert draft.coverage["selected_readings"] == 5
+    assert draft.transferred == 7
+    assert draft.kept_existing == 0
+    assert draft.coverage["replaced_targets"] == 3
+    assert draft.coverage["selected_readings"] == 8
     assert draft.coverage["list_targets"] == 1
     assert draft.coverage["partial_targets"] == 1
     assert draft.out_of_tolerance == 0
     with closing(load_workbook(draft.output_path)) as saved, closing(load_workbook(form)) as original:
         sheet = saved[name]
         assert [sheet.cell(row, char + 4).value for row in range(17, 24)] == [
-            "10.0042", "5.0060\n5.0040", 0, FORMULA, " ", "CONFORMS", "R 1.82",
+            "10.0042", "5.0060\n5.0040", "25.0600", "0.0500", "1.0000", "CONFORMS", "R 1.82",
         ]
         assert sheet.cell(17, char + 4).data_type == "s"
         assert sheet.cell(17, char + 4).fill.fgColor.rgb == "FFFFF2CC"
@@ -207,15 +208,16 @@ def test_saved_packet_keeps_source_parts_and_traces_lists_and_manual_values(tmp_
                 assert (after.value, after._style) == (before.value, before._style)
         rows = _review(saved)
         selection = [row for row in rows if row["Component value"]]
-        assert [row["Component value"] for row in selection] == ["10.0042", "5.0060", "5.0040", "CONFORMS", "R 1.82"]
+        assert [row["Component value"] for row in selection] == ["10.0042", "5.0060", "5.0040", "25.0600", "0.0500", "1.0000", "CONFORMS", "R 1.82"]
         assert "REQUIREMENT_DECODE_PENDING" in selection[1]["Validation"]
         assert selection[0]["Target disposition"] == "partial"
         assert selection[0]["Source Actual"] == "10.0042"
         assert selection[0]["Source Deviation"] == "+0.001"
-        assert "INFERRED_TOOLING" in selection[3]["Validation"]
-        assert selection[3]["Report SHA256"] == old_hashes[1]
-        assert selection[3]["Source value"] == "PASS"
-        assert selection[3]["CMM line"] is None
+        thread=next(row for row in selection if row['Char No.']=='17')
+        assert "INFERRED_TOOLING" in thread["Validation"]
+        assert thread["Report SHA256"] == old_hashes[1]
+        assert thread["Source value"] == "PASS"
+        assert thread["CMM line"] is None
         inventory = [row for row in rows if row["Status"] == "SOURCE"]
         assert len(inventory) == len({row["Source ID"] for row in inventory}) == 10
         assert "TEST ONLY" in saved["CMM Review"]["A1"].value
@@ -323,7 +325,9 @@ def test_same_article_traces_each_report_and_inherits_test_only(tmp_path):
         assert result.coverage["status"] == "INCOMPLETE"
     rerun = service.transfer_package(result.output_path, (machine, manual), tmp_path / "rerun.xlsx",
                                      options=TransferOptions(pairing_confirmed=True))
-    assert rerun.test_only and rerun.transferred == 0
+    assert rerun.test_only and rerun.transferred == 5
+    assert rerun.coverage['replaced_targets']==5
+    assert rerun.kept_existing==2  # Existing manual-only entries have no CMM Actual replacement.
     with closing(load_workbook(rerun.output_path)) as saved:
         assert "TEST ONLY" in saved["CMM Review 2"]["A1"].value
 
@@ -366,7 +370,7 @@ def test_corrupted_packet_draft_never_publishes(tmp_path, monkeypatch, change):
         draft = replace(draft, packet_proof=None if change == "missing" else object() if change == "untyped" else proof)
         for name, address, value in [
             ("value", "G17", "+0.001"), ("list order", "G18", "5.0040\n5.0060"),
-            ("tooling", "J22", "CMM"), ("populated", "G19", "25.0600"), ("accountability", "M22", "PASS"),
+            ("tooling", "J22", "CMM"), ("populated", "G19", "999.9999"), ("accountability", "M22", "PASS"),
         ]:
             if change == name:
                 draft = replace(draft, writes=dict(draft.writes) | {address: value})

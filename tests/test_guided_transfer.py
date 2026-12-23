@@ -61,7 +61,7 @@ def test_missing_pairing_and_units_are_answered_in_app_then_written(tmp_path, la
     assert not outcome.blocked and outcome.test_only
     assert {q.key for q in seen} == {'pairing', 'units'}
     assert saved(outcome.output_path, res, tool, layout=layout) == ('10.0042', 'CMM')
-    assert saved(outcome.output_path, 'G20' if layout == 'candidate' else 'F20', 'G21' if layout == 'candidate' else 'F21', layout=layout) == (0, FORMULA)
+    assert saved(outcome.output_path, 'G20' if layout == 'candidate' else 'F20', 'G21' if layout == 'candidate' else 'F21', layout=layout) == ('0.0500', '1.0000')
     assert before == {p: sha256(p.read_bytes()).hexdigest() for p in before}
     with closing(load_workbook(outcome.output_path)) as book:
         review = ' '.join((str(c.value) for row in book['CMM Review'] for c in row if c.value is not None))
@@ -189,7 +189,7 @@ def test_ambiguous_saved_rules_require_a_choice_and_declining_keeps_assignments_
     assert len(next((q for q in seen if q.key == 'saved_rules')).choices) == 3
     assert saved(result.output_path, 'G18', 'G22') == (None, None)
 
-def test_remembered_mapping_preserves_existing_zero_and_formula(tmp_path):
+def test_remembered_mapping_replaces_existing_zero_and_formula_from_cmm(tmp_path):
     form = slot_form(tmp_path / 'job.xlsx')
     report = make_pdf(tmp_path / 'report.pdf')
     install_example_rule(tmp_path, form, report)
@@ -199,7 +199,7 @@ def test_remembered_mapping_preserves_existing_zero_and_formula(tmp_path):
         sheet['G22'] = FORMULA
         book.save(form)
     result = desktop.transfer_guided(form, (report,), answerer({'saved_rules': 'use'}, []), store_dir=tmp_path / 'rules')
-    assert saved(result.output_path, 'G18', 'G22', 'J18', 'J22') == (0, FORMULA, None, None)
+    assert saved(result.output_path, 'G18', 'G22', 'J18', 'J22') == ('5.0060', '5.0040', 'CMM', 'CMM')
 
 def test_positive_scalar_and_slot_rules_are_confirmed_in_app(tmp_path):
     form = slot_form(tmp_path / 'job.xlsx')
@@ -284,10 +284,10 @@ def test_case_only_copy_reuses_confirmed_order_without_enabling_other_groups(tmp
     result=desktop.transfer_guided(copy,(report,),answerer({'saved_rules':'use','instances':'hold'},seen),store_dir=tmp_path/'rules')
 
     assert [q.key for q in seen]==['saved_rules','instances']
-    assert result.transferred==3 and not result.blocked
+    assert result.transferred==4 and not result.blocked
     cells=tuple(f'{column}{row}' for row in (22,23,24,25) for column in (result_col,tool_col))
     assert saved(result.output_path,*cells,layout=layout)==('5.0040','CMM','5.0060','CMM',None,None,None,None)
-    assert saved(result.output_path,f'{result_col}20',f'{result_col}21',layout=layout)==(0,FORMULA)
+    assert saved(result.output_path,f'{result_col}20',f'{result_col}21',layout=layout)==(0,'1.0000')
     with closing(load_workbook(result.output_path)) as book:
         assert tuple(book[sheet_name].cell(row,col).value for row in (22,23,24,25))==labels
     assert sha256(copy.read_bytes()).hexdigest()==fingerprint

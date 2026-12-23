@@ -982,8 +982,22 @@ def _target_decision(target: Target, choices, notes, *, candidate, blocked, shar
             validation.append("EXISTING_RESULT_CONFLICT")
         if tooling and target.tooling_present and _canonical_tool(tooling) != _canonical_tool(target.existing_tooling):
             validation.append("EXISTING_TOOLING_CONFLICT")
-        return replace(base, disposition="existing", reasons=("EXISTING_RESULT_PRESERVED", *notes),
-                       validation_flags=tuple(validation))
+        safe = not (blocked or target.issue or shared_results) and bool(choices)
+        machine = safe and all(choice.selection.ref.kind == "machine" for choice in choices)
+        if not machine:
+            reasons = ["EXISTING_RESULT_NOT_REPLACED", *notes]
+            if target.issue:
+                reasons.append(target.issue)
+            if shared_results:
+                reasons.append("SHARED_RESULTS_DESTINATION")
+            if blocked:
+                reasons.append("PACKAGE_BLOCKED")
+            elif not choices and not notes:
+                reasons.append("UNAUTHORIZED_SOURCE_CANDIDATES" if candidate else "SOURCE_ABSENT")
+            elif safe:
+                reasons.append("NO_MACHINE_REPLACEMENT_SOURCE")
+            return replace(base, disposition="existing", reasons=tuple(reasons),
+                           validation_flags=tuple(validation))
     if blocked or target.issue or shared_results or not choices:
         reasons = [*notes]
         if target.issue:
@@ -1006,8 +1020,11 @@ def _target_decision(target: Target, choices, notes, *, candidate, blocked, shar
         if any(count != quantity for count in readings_by_meaning.values()):
             notes = (*notes, "PARTIAL_GROUP")
     reason = ("PARTIAL_TARGET", *notes) if any(choice.partial for choice in choices) else notes
+    disposition = "partial" if reason else "transferred"
+    if target.results_present:
+        reason = (*reason, "EXISTING_RESULT_REPLACED")
     return replace(
-        base, disposition="partial" if reason else "transferred",
+        base, disposition=disposition,
         selections=tuple(choice.selection for choice in choices), rendered_value=rendered,
         proposed_tooling=tooling, tooling_write=None if target.tooling_present else tooling,
         reasons=reason, validation_flags=tuple(validation),

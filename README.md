@@ -4,6 +4,8 @@ The local importer copies evidence from one or more CMM reports into a new draft
 
 Supply a Form 3 with the drawing characteristics filled in. The repository includes a blank layout reference and synthetic fixtures. [Blank A&M FAIR workbook](templates/am-fair-form3.xlsx)
 
+The normal workflow works like **Save As**: edit a copy of the supplied workbook package, retaining its layout and drawing-derived information, then save under a new filename. A verified structured CMM result replaces any existing Results entry, including zero or an ordinary formula. CMM Review records the previous entry and the sourced replacement. Existing Tooling stays unchanged; blank Tooling receives CMM when established. Ambiguous, unsafe, source-absent and manual-only existing entries stay for review. Neither input file changes. The strict legacy trials below retain their historical Results-preservation behaviour.
+
 ## Install for the synthetic trial
 
 Use Python 3.12 from python.org with Tk support for the desktop window. The headless CLI and tests do not require Tk. These instructions install into a local virtual environment; no Excel installation is needed for processing.
@@ -35,7 +37,7 @@ In the window select `tests/fixtures/form3-candidate.xlsx` and `tests/fixtures/g
 
 Select multiple PDFs together in **CMM reports**. Click **Transfer results**. If a document identifier or dimensional units are absent, the app asks you to confirm the missing information. If reports describe several articles, choose the article in the confirmation window and run once per article. Identical reports count once. Cancel any question to stop without saving.
 
-There is no settings-file picker. Previously checked rules are discovered from the private application rule store and offered for confirmation when the exact reports and Form 3 characteristic evidence match. A renamed workbook or changed Results/Tooling can reuse these rules; changed requirements, identifiers, units or report content cannot silently reuse them. Existing entries are still preserved. TEST ONLY rules keep their pending-Quality status.
+There is no settings-file picker. Previously checked rules are discovered from the private application rule store and offered for confirmation when the exact reports and Form 3 characteristic evidence match. A renamed workbook or changed Results/Tooling can reuse these rules; changed requirements, identifiers, units or report content cannot silently reuse them. TEST ONLY rules keep their pending-Quality status.
 
 Newly installed rules also tolerate changes only to the case of characteristic letters: `13a, b` and `13A, B` identify the same targets. Printed labels stay unchanged. Confirming report order for selected groups can install exact bindings for those groups while other repeated groups remain unresolved; it does not enable a workbook-wide ordering convention.
 
@@ -51,13 +53,13 @@ python -m am_cmm transfer --form3 tests/fixtures/form3-candidate.xlsx --report t
 python -m am_cmm transfer --form3 tests/fixtures/form3-v512.xlsx --report tests/fixtures/geopak.pdf --report tests/fixtures/geopak.pdf --output output/draft-v512.xlsx
 ```
 
-The second transfer repeats the PDF to demonstrate content deduplication. Open either draft and check the first Results cell (`G17` or `F17`) for `10.0042`. The next Results cell contains the two directly associated readings, `5.0040` and `5.0060`, on separate lines in printed order. CMM Review traces each reading. Repeated measurements can fill suffixed rows when an explicit mapping or confirmed reporting-slot convention establishes the assignment.
+The second transfer repeats the PDF to demonstrate content deduplication. Open either draft and check the first Results cell (`G17` or `F17`) for `10.0042`. The next Results cell contains the two directly associated readings, `5.0040` and `5.0060`, on separate lines in printed order. The next three Results cells become text `25.0600`, `0.0500` and `1.0000`, replacing the old text, zero and blank-display formula. CMM Review traces each reading and replacement. Repeated measurements can fill suffixed rows when an explicit mapping or confirmed reporting-slot convention establishes the assignment.
 
 Repeat `--report` for each PDF. Use `--article` to select a serial, `--confirm-pairing` for inspected combinations with missing identity and `--units-mm` for absent units. The convention flags are `--reporting-slots` and `--scalar-magnitude`. Use `--test-only` for experimental drafts and `--decision-reference` to record a decision reference. With `--options FILE`, explicit flags override their corresponding JSON values and omitted flags preserve them. Keep real inputs, profiles and generated drafts private.
 
 Provide a new output path on a local filesystem that supports hard links, such as APFS or NTFS. Exit code 0 means the importer saved a draft and may include held measurements or pending validation. Exit code 2 indicates a blocked transfer or an input/output error. If the workbook can safely be copied, the blocked run saves a draft with zero measurement writes and the reasons in CMM Review.
 
-Coverage distinguishes target rows, Result cells, selected readings and unique sources. Review includes partial targets, existing results, held and source-absent targets, orphan sources, other articles and validation still pending.
+Coverage distinguishes target rows, Result cells, selected readings and unique sources, with a separate count of replaced Results. Review includes partial targets, retained unverified entries, held and source-absent targets, orphan sources, other articles and validation still pending.
 
 ## Raster MEAS reports
 

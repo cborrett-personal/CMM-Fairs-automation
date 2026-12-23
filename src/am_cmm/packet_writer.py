@@ -241,6 +241,10 @@ def _review_rows(form, packet):
 def packet_coverage(packet: PacketPlan) -> dict[str, int | str]:
     counts = asdict(packet.coverage)
     counts["list_targets"] = sum(len(decision.selections) > 1 for decision in packet.decisions)
+    counts["replaced_targets"] = sum(
+        decision.rendered_value is not None and "EXISTING_RESULT_REPLACED" in decision.reasons
+        for decision in packet.decisions
+    )
     incomplete = packet.blocked or any(counts[key] for key in (
         "partial_targets", "unresolved_targets", "source_absent_targets", "grouped_unassigned_sources",
         "orphan_sources", "existing_targets",
@@ -279,7 +283,8 @@ def _metadata(form, proof):
         "status": "BLOCKED" if packet.blocked else "DRAFT",
         "rule": "Evidence-driven package" + (f" | {'; '.join(assumptions)}" if assumptions else ""),
         "identity": identity,
-        "summary": f"{transferred} Results written; {packet.coverage.existing_targets} existing retained",
+        "summary": (f"{transferred} Results written ({counts['replaced_targets']} replaced); "
+                    f"{packet.coverage.existing_targets} existing retained for review"),
         "test_only": "true" if test_only else "false",
     }
 
@@ -308,8 +313,13 @@ def _validate_destinations(form, packet):
             raise ValueError("Packet proof contains an unverified destination")
         tooling_owners[target.tooling_cell].append((target, decision))
         if decision.rendered_value is not None:
-            if target.issue or target.results_present or target.shared_results or target.results_cell in allowed:
+            if target.issue or target.shared_results or target.results_cell in allowed:
                 raise ValueError(f"Packet proof attempts to write an unsafe Result at {target.results_cell}")
+            replacing = "EXISTING_RESULT_REPLACED" in decision.reasons
+            if replacing != target.results_present or (replacing and (
+                not decision.selections or any(s.ref.kind != "machine" for s in decision.selections)
+            )):
+                raise ValueError(f"Packet proof lacks CMM replacement evidence at {target.results_cell}")
             allowed[target.results_cell] = decision.rendered_value
     for address, owners in tooling_owners.items():
         methods = {decision.tooling_write for _, decision in owners} - {None}
