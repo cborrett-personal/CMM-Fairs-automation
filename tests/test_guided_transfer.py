@@ -151,7 +151,7 @@ def test_saved_rules_are_discovered_on_a_copy_and_apply_only_after_confirmation(
     assert [q.key for q in seen] == ['saved_rules']
     assert saved(outcome.output_path, 'N25') == ('Local inspection comment',)
 
-@pytest.mark.parametrize('changed', ['requirement', 'report'])
+@pytest.mark.parametrize('changed', ['requirement', 'report', 'parent', 'suffix'])
 def test_changed_semantic_evidence_cannot_reuse_saved_assignments(tmp_path, changed):
     form = slot_form(tmp_path / 'job.xlsx')
     report = make_pdf(tmp_path / 'report.pdf')
@@ -160,7 +160,10 @@ def test_changed_semantic_evidence_cannot_reuse_saved_assignments(tmp_path, chan
         make_pdf(report, record_overrides={1: {'actual': '5.0070'}})
     else:
         with closing(load_workbook(form)) as book:
-            book['AS9102 Form 3']['F18'] = 'Ø6.000 ±0.010'
+            sheet=book['AS9102 Form 3']
+            if changed=='parent':sheet['C18']='23A';sheet['C22']='23B'
+            elif changed=='suffix':sheet['C22']='13C'
+            else:sheet['F18'] = 'Ø6.000 ±0.010'
             book.save(form)
     seen = []
     outcome = desktop.transfer_guided(form, (report,), answerer({'instances': 'hold'}, seen), store_dir=tmp_path / 'rules')
@@ -248,3 +251,43 @@ def test_missing_units_on_one_page_are_confirmed_even_when_another_page_prints_m
     assert [q.key for q in seen]==['units']
     assert not result.blocked and result.test_only
     assert saved(result.output_path,'G17','J17')==('10.0042','CMM')
+
+
+@pytest.mark.parametrize('layout,result_col,tool_col', [('candidate','G','J'),('v512','F','I')])
+@pytest.mark.parametrize('labels', [('13A','B','14A','B'),('13a','b','14a','b'),('13A','b','14a','B')], ids=['upper','lower','mixed'])
+def test_case_only_copy_reuses_confirmed_order_without_enabling_other_groups(tmp_path,layout,result_col,tool_col,labels):
+    from am_cmm.guided import register_local_rule
+    col=3 if layout=='candidate' else 2
+    sheet_name='AS9102 Form 3' if layout=='candidate' else 'Sheet1'
+    def edit(_,sheet):
+        sheet.cell(18,col).value=93
+        sheet.cell(19,col).value=94
+        for row,key,kind,requirement in [(22,'13a','Diameter','Ø5.000 ±0.010'),(23,'b','Diameter','Ø5.000 ±0.010'),(24,'14A','Distance','25.000 ±0.100'),(25,'B','Distance','25.000 ±0.100')]:
+            for offset,value in [(0,key),(2,kind),(3,requirement)]:sheet.cell(row,col+offset).value=value
+    form=make_workbook(tmp_path/'job.xlsx',layout,mutate=edit)
+    report=make_pdf(tmp_path/'report.pdf',record_overrides={
+        1:{'line':'900'},2:{'line':'100'},
+        4:{'dim':'14','nominal':'25.000','actual':'25.0600','upper':'+0.100','lower':'-0.100'},
+    })
+    parsed=parse_cmm(report)
+    ordered=sorted(((i,m) for i,m in enumerate(parsed.records,1) if m.dim_no=='13'),key=lambda pair:(pair[1].page,pair[1].visual_lines))
+    options=TransferOptions(test_only=True,workbook_sha256=read_form3(form,reporting_groups=True).sha256,
+        report_sha256s=(parsed.sha256,),reference='Synthetic user-confirmed report order for parent 13 only',
+        bindings=tuple(TargetBinding(key,(SourceRef(parsed.sha256,'machine',index,'Actual'),)) for key,(index,_) in zip(('13A','13B'),ordered)))
+    assert options.reporting_slots is False
+    register_local_rule(form,(report,),options,label='Confirmed subset',store_dir=tmp_path/'rules')
+    with closing(load_workbook(form)) as book:
+        for row,label in zip((22,23,24,25),labels):book[sheet_name].cell(row,col).value=label
+        copy=tmp_path/'case-only-copy.xlsx';book.save(copy)
+    fingerprint=sha256(copy.read_bytes()).hexdigest();seen=[]
+
+    result=desktop.transfer_guided(copy,(report,),answerer({'saved_rules':'use','instances':'hold'},seen),store_dir=tmp_path/'rules')
+
+    assert [q.key for q in seen]==['saved_rules','instances']
+    assert result.transferred==3 and not result.blocked
+    cells=tuple(f'{column}{row}' for row in (22,23,24,25) for column in (result_col,tool_col))
+    assert saved(result.output_path,*cells,layout=layout)==('5.0040','CMM','5.0060','CMM',None,None,None,None)
+    assert saved(result.output_path,f'{result_col}20',f'{result_col}21',layout=layout)==(0,FORMULA)
+    with closing(load_workbook(result.output_path)) as book:
+        assert tuple(book[sheet_name].cell(row,col).value for row in (22,23,24,25))==labels
+    assert sha256(copy.read_bytes()).hexdigest()==fingerprint
