@@ -44,11 +44,17 @@ def default_store_dir():
         return Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'AM CMM to FAIR/rules'
     return Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'am-cmm-fair/rules'
 
-def _form_signature(form, *, canonical_labels=True):
+def _form_signature(form, *, canonical_labels=True, canonical_styles=False):
     ignored = {'existing_result', 'results_present', 'existing_tooling', 'tooling_present', 'inspection_cells'}
+    if not canonical_styles:
+        ignored.add('requirement_format')  # Preserve the original version 1 contract.
     targets = []
     for target in form.targets:
         evidence = {f.name: getattr(target, f.name) for f in fields(target) if f.name not in ignored}
+        if canonical_styles and target.requirement_format:
+            origin = r'(FAIR_REQUIREMENT_SOURCE: ' + re.escape(form.sheet_name) + r'![A-Z]+[1-9][0-9]*; )'
+            evidence['requirement_evidence'] = re.sub(
+                origin + r'style -?[0-9]+; (?=font )', r'\1', target.requirement_evidence, count=1)
         raw = target.raw_char_no
         if canonical_labels and re.fullmatch(r'[0-9]+[A-Z]', target.char_no) and re.fullmatch(r'[0-9]*[A-Za-z]', raw):
             # Normalize only the printed characteristic suffix, not requirements,
@@ -70,7 +76,7 @@ def register_local_rule(form_path, report_paths, options, *, label, store_dir=No
     hashes = sorted({_digest(path) for path in report_paths})
     if form.sha256 != options.workbook_sha256 or set(hashes) != set(options.report_sha256s):
         raise ValueError('Checked rules must match the exact setup input fingerprints')
-    record = dict(version=1, label=label.strip(), form_signature=_form_signature(form), original_workbook_sha256=form.sha256, report_sha256s=hashes, options=asdict(options))
+    record = dict(version=2, label=label.strip(), form_signature=_form_signature(form, canonical_styles=True), original_workbook_sha256=form.sha256, report_sha256s=hashes, options=asdict(options))
     directory = Path(store_dir) if store_dir is not None else default_store_dir()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     key = sha256(_json((record['form_signature'], hashes, label, options.selected_article)).encode()).hexdigest()
@@ -90,7 +96,11 @@ def _saved_rules(form, hashes, directory):
     result = []
     warnings = []
     # Earlier records remain valid against their exact original label spelling.
-    signatures = {_form_signature(form), _form_signature(form, canonical_labels=False)}
+    signatures = {
+        1: {_form_signature(form), _form_signature(form, canonical_labels=False)},
+        2: {_form_signature(form, canonical_styles=True)},
+    }
+    form_mismatch = False
 
     def unique(pairs):
         if len(dict(pairs)) != len(pairs):
@@ -101,15 +111,21 @@ def _saved_rules(form, hashes, directory):
             if path.is_symlink() or path.stat().st_size > 2000000:
                 raise ValueError('unsupported saved rule file')
             data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
-            if set(data) != {'version', 'label', 'form_signature', 'original_workbook_sha256', 'report_sha256s', 'options'} or data['version'] != 1:
+            if set(data) != {'version', 'label', 'form_signature', 'original_workbook_sha256', 'report_sha256s', 'options'} or type(data['version']) is not int or data['version'] not in signatures:
                 raise ValueError('unsupported saved rule format')
             options = TransferOptions.from_dict(data['options'])
             if not isinstance(data['label'], str) or not data['label'].strip() or (not isinstance(data['original_workbook_sha256'], str)) or (re.fullmatch('[0-9a-f]{64}', data['original_workbook_sha256']) is None) or (data['original_workbook_sha256'] != options.workbook_sha256) or (set(data['report_sha256s']) != set(options.report_sha256s)):
                 raise ValueError('inconsistent saved rule scope')
-            if data['form_signature'] in signatures and set(data['report_sha256s']) == set(hashes):
-                result.append((path.stem, data['label'], replace(options, workbook_sha256=form.sha256, report_sha256s=tuple(hashes))))
+            if set(data['report_sha256s']) == set(hashes):
+                if data['form_signature'] in signatures[data['version']]:
+                    result.append((path.stem, data['label'], replace(options, workbook_sha256=form.sha256, report_sha256s=tuple(hashes))))
+                else:
+                    form_mismatch = True
         except (ValueError, TypeError, OSError, KeyError):
             warnings.append('A saved local rule could not be validated and was not used.')
+    if form_mismatch and not result:
+        warnings.append('SAVED_RULE_FORM_MISMATCH: checked rules match these reports, but the FAIR characteristics, '
+                        'fonts, formats, identifiers or destinations differ from their setup evidence. No saved rule was applied.')
     return (result, warnings)
 
 def _choose(ask, key, title, detail, choices):
