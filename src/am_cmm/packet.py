@@ -872,6 +872,27 @@ def _associated_group(group, sources, options, columns, markers):
         return _machine_choice(item, target, options, column, None)
 
     manual = "manual" in kinds
+    if len(sources) == 1 and len(group) > 1 and all(_target_parts(key)[1] for key in keys):
+        source = sources[0]
+        parent, _ = _target_parts(keys[0])
+        individual = (isinstance(source.source, Measurement)
+                      and bool(_target_parts(source.source.element_name.strip().upper())[1]))
+        if source.parent == parent and not individual:
+            if len({_family(t.type_label) for t in group}) != 1:
+                return hold("SHARED_READING_INCOMPATIBLE_TARGETS")
+            if manual and _PASS.fullmatch(source.source.text.strip()) and not _pass_scope_matches(source, group):
+                return hold("MANUAL_PASS_SCOPE_OR_QUANTITY_UNRESOLVED")
+            evaluated = [evaluate(source, target) for target in group]
+            if not all(choice for choice, _ in evaluated):
+                return hold(next(reason for choice, reason in evaluated if not choice))
+            choices = [choice for choice, _ in evaluated]
+            values = {(choice.selection.resolved_column, choice.selection.ref.transform,
+                       choice.selection.rendered_value) for choice in choices}
+            if not _same_meaning(choices) or len(values) != 1:
+                return hold("SHARED_READING_CONFLICTING_FIELDS")
+            return {target.char_no: (replace(choice, selection=replace(
+                choice.selection, rule="SHARED_PARENT_READING")),)
+                for target, choice in zip(group, choices, strict=True)}, {}
     if manual and len(sources) == 1:
         source = sources[0]
         printed = source.source.text.strip()

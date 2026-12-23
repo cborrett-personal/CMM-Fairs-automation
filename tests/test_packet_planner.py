@@ -269,7 +269,10 @@ def test_manual_pass_quantity_and_approved_scope_require_suitable_targets():
     assert result.coverage.selected_readings == 3
     assert result.coverage.unique_selected_sources == 2
     no_quantity = replace(source, annotations=(annotation(2, "PASS", "#BUB_2"),))
-    assert not plan(workbook, no_quantity).writes
+    shared = plan(workbook, no_quantity)
+    assert dict(shared.writes) == {"G17": "CONFORMS", "J17": "Thread Gauge",
+                                   "G18": "CONFORMS", "J18": "Thread Gauge"}
+    assert all(d.selections[0].rule == "SHARED_PARENT_READING" for d in shared.decisions[:2])
     scope = ManualGroupScope(manual_ref(no_quantity, 1, role="pass"), ("2A", "2B"))
     assert dict(plan(workbook, no_quantity, manual_group_scopes=(scope,)).writes)["G18"] == "CONFORMS"
 
