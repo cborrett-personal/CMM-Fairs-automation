@@ -41,7 +41,7 @@ _BALLOON = re.compile(r"#?\s*BUB(?:\s*_\s*|\s+)([0-9]+)", re.IGNORECASE)
 _FEATURE_INSTANCE = re.compile(r"(.+)_([0-9]+)")
 _TYPED_NUMBER = rf"{_DECIMAL_TOKEN}(?:\s*(?:°|[A-Za-zµμ]{{1,3}}))?"
 _TYPED_READING = re.compile(
-    rf"(?:R(?:A)?\s*|Ø\s*)?{_TYPED_NUMBER}(?:\s*[X×]\s*{_TYPED_NUMBER})?"
+    rf"(?:R(?:A|Z)?\s*|Ø\s*)?{_TYPED_NUMBER}(?:\s*[X×]\s*{_TYPED_NUMBER})?"
     r"|PASS(?:\s*[X×]\s*[0-9]+)?",
     re.IGNORECASE,
 )

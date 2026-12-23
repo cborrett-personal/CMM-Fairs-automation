@@ -515,25 +515,27 @@ def test_mapped_control_preserves_printed_roles_with_unambiguous_scoped_control_
     assert not ambiguous.writes
 
 
-def test_context_scoped_profile_selects_signed_control_from_printed_actual():
+def test_scoped_distance_control_is_not_a_final_profile_result():
     workbook = form(target("1", 17, "Profile"))
     source = report("setup A", reading("1", 1, "-0.031", "Distance"))
     assert not plan(workbook, source).writes
     binding = TargetBinding("1", (machine_ref(source, 1, role="control"),))
-    assert dict(plan(workbook, source, bindings=(binding,), scalar_magnitude=True).writes)["G17"] == "-0.031"
+    result=plan(workbook, source, bindings=(binding,), scalar_magnitude=True)
+    assert not result.blocked and not result.writes
+    assert "PROFILE_FINAL_RESULT_NOT_ESTABLISHED" in result.decisions[0].reasons
 
 
 @pytest.mark.parametrize(("actual", "magnitude"), [("-0.02480", "0.02480"), ("0.01820", "0.01820")])
-def test_explicit_profile_offset_magnitude_retains_printed_source(actual, magnitude):
+def test_explicit_profile_offset_is_preserved_as_evidence_only(actual, magnitude):
     workbook = form(target("1", 17, "Profile", "¡ unreadable glyph"))
     source = report("setup A", reading("1", 1, actual, "Distance", nominal="0.0", error="0.002"))
     assert not plan(workbook, source, scalar_magnitude=True).writes
     binding = TargetBinding("1", (machine_ref(source, 1, role="profile_offset", transform="magnitude"),))
     result = plan(workbook, source, bindings=(binding,))
-    assert dict(result.writes)["G17"] == magnitude
-    selection = result.decisions[0].selections[0]
-    assert (selection.raw_token, selection.resolved_column) == (actual, "Actual")
-    assert "REQUIREMENT_DECODE_PENDING" in selection.validation_flags
+    assert not result.blocked and not result.writes
+    assert result.sources[0].actual == actual
+    assert "PROFILE_FINAL_RESULT_NOT_ESTABLISHED" in result.decisions[0].reasons
+    assert result.sources[0].mapping_proposals
 
 
 @pytest.mark.parametrize(("source_kind", "column", "target_kind", "details"), [
@@ -550,14 +552,21 @@ def test_profile_offset_binding_requires_scalar_distance_actual_and_profile_targ
     source = report("setup A", reading("1", 1, "-0.02480", source_kind, error="0.002", **details))
     binding = TargetBinding("1", (machine_ref(source, 1, column, role="profile_offset", transform="magnitude"),))
     result = plan(workbook, source, bindings=(binding,))
-    assert result.blocked and not result.writes
+    assert not result.writes
+    if target_kind == "Profile":
+        assert not result.blocked
+        assert "PROFILE_FINAL_RESULT_NOT_ESTABLISHED" in result.decisions[0].reasons
+    else:
+        assert result.blocked
 
 
 def test_generic_profile_control_binding_still_rejects_magnitude():
     workbook = form(target("1", 17, "Profile"))
     source = report("setup A", reading("1", 1, "-0.02480", "Distance"))
     binding = TargetBinding("1", (machine_ref(source, 1, role="control", transform="magnitude"),))
-    assert plan(workbook, source, bindings=(binding,)).blocked
+    result=plan(workbook, source, bindings=(binding,))
+    assert not result.blocked and not result.writes
+    assert "PROFILE_FINAL_RESULT_NOT_ESTABLISHED" in result.decisions[0].reasons
 
 
 @pytest.mark.parametrize(("source_kind", "column", "target_kind", "transform", "details"), [
@@ -575,7 +584,12 @@ def test_profile_points_binding_requires_signed_scalar_distance_actual_and_profi
     source = report("setup A", reading("1", 1, "-0.02480", source_kind, error="0.002", **details))
     binding = TargetBinding("1", (machine_ref(source, 1, column, role="profile_points", transform=transform),))
     result = plan(workbook, source, bindings=(binding,))
-    assert result.blocked and not result.writes
+    assert not result.writes
+    if target_kind == "Profile":
+        assert not result.blocked
+        assert "PROFILE_FINAL_RESULT_NOT_ESTABLISHED" in result.decisions[0].reasons
+    else:
+        assert result.blocked
 
 
 @pytest.mark.parametrize("transform", ["supplement", "radius_difference", "180 - source"])
@@ -638,7 +652,8 @@ def test_scoped_profile_alias_uses_reported_distance_actual_not_its_error():
     source = report("setup A", reading("1", 1, "-0.031", "Distance", error="0.001"))
     binding = TargetBinding("1", (machine_ref(source, 1, "Error", role="control"),))
     result = plan(workbook, source, bindings=(binding,))
-    assert result.blocked and not result.writes
+    assert not result.blocked and not result.writes
+    assert "PROFILE_FINAL_RESULT_NOT_ESTABLISHED" in result.decisions[0].reasons
 
 
 def test_unsupported_profile_cannot_reach_scalar_form_error_fallback():
