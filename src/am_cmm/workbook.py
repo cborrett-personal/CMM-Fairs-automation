@@ -878,6 +878,13 @@ def _targets(package, sheet, header, columns, *, reporting_groups=False):
             issues_for_row.append('AMBIGUOUS_FORM3_ROW: a Result or Tooling merge crosses another numbered field')
         if any(area.covers(points[role]) for area in sheet.formula_ranges for role in ('results', 'tooling')):
             issues_for_row.append('FORMULA_DESTINATION: an existing formula controls a destination')
+        result_field = sheet.cells.get(points['results'])
+        result_formula = _first(result_field, 'f')
+        if reporting_groups and result_formula is not None and (
+            result_formula.getAttribute('t') not in {'', 'normal'}
+            or result_field.hasAttribute('cm') or result_field.hasAttribute('vm')
+        ):
+            issues_for_row.append('FORMULA_DESTINATION: shared, array or metadata-controlled Result formula ownership is unverified')
         for role in ('type', 'requirement'):
             point = points[role]
             field = sheet.cells.get(point)
@@ -1071,7 +1078,7 @@ def _with_text(cell, value):
         raise ValueError('Draft text exceeds the Excel cell limit')
     cell.setAttribute('t', 'inlineStr')
     for child in _elements(cell):
-        if child.localName in {'v', 'is'}:
+        if child.localName in {'v', 'is', 'f'}:
             cell.removeChild(child)
     inline = _add(cell, 'is', _first(cell, 'extLst'))
     text = _add(inline, 't')
@@ -1100,6 +1107,28 @@ def _write_cells(sheet, writes):
             cell.setAttribute('r', _address(point))
             sheet.cells[point] = cell
         _with_text(cell, value)
+
+
+def _invalidate_replaced_formula_chain(package, archive, sheet, writes):
+    """Drop an optional calculation cache only when a formula is being removed.
+
+    Excel rebuilds the chain on the full recalculation already requested by
+    _append_review. Other worksheets, formulas and cached cell values stay intact.
+    """
+    if not any(_first(sheet.cells.get(_coordinate(address)), 'f') is not None for address in writes):
+        return set()
+    removed = set()
+    for relationship in list(_elements(package.rels, 'Relationship')):
+        if relationship.getAttribute('Type') != f'{_DOC_REL}/calcChain':
+            continue
+        path = _related_path(_WORKBOOK, relationship)
+        _document(archive, path, _MAIN, 'calcChain')
+        removed.add(path)
+        package.rels.removeChild(relationship)
+        for entry in list(_elements(package.content_types, 'Override')):
+            if entry.getAttribute('PartName').lstrip('/').casefold() == path.casefold():
+                package.content_types.removeChild(entry)
+    return removed
 
 
 def _mapped_assignment(plan, target, row):
@@ -1575,6 +1604,10 @@ def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
                     crops = prepare_packet_crops(Path(directory), output_path, plan.packet_proof.packet_plan.sources)
             else:
                 _validate_writes(plan, form)
+            removed_parts = set()
+            if packet and plan.writes:
+                sheet = package.sheets[form.sheet_name.casefold()]
+                removed_parts = _invalidate_replaced_formula_chain(package, original, sheet, plan.writes)
             review_name, review_path = _append_review(package)
             changes = {
                 _WORKBOOK: _serialize(package.workbook),
@@ -1595,6 +1628,8 @@ def write_draft(input_path: Path, plan: DraftPlan, output_path: Path) -> Path:
                 with ZipFile(handle, 'w', compression=ZIP_DEFLATED) as draft:
                     draft.comment = original.comment
                     for info in original.infolist():
+                        if info.filename in removed_parts:
+                            continue
                         payload = changes[info.filename] if info.filename in changes else original.read(info)
                         draft.writestr(copy(info), payload)
                     draft.writestr(review_path, review)

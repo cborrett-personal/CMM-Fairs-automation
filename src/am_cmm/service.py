@@ -875,7 +875,7 @@ def transfer_package(form3_path, report_paths, output_path, *, options: "Transfe
         messages=packet.issues + packet.warnings,
         test_only=test_only,
         coverage=packet_coverage(packet),
-        review_count=counts.unresolved_targets + counts.source_absent_targets,
+        review_count=counts.unresolved_targets + counts.source_absent_targets + counts.existing_targets,
         transferred=counts.transferred_targets + counts.partial_targets,
         kept_existing=counts.existing_targets,
         out_of_tolerance=sum("OUT_OF_TOLERANCE" in decision.validation_flags for decision in written),

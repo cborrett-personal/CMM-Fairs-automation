@@ -247,7 +247,7 @@ def _transfer_guided(form_path, report_paths, ask, store_dir, output_path):
         current = plan_packet(form, reports, options)
         if not current.blocked:
             bound = {b.target_key for b in options.bindings} | {key for scope in options.manual_group_scopes for key in scope.target_keys}
-            parents = Counter((re.match('(\\d+)', t.char_no)[1] for t in form.targets if re.fullmatch('\\d+[A-Z]', t.char_no) and t.char_no not in bound and (not t.results_present)))
+            parents = Counter((re.match('(\\d+)', t.char_no)[1] for t in form.targets if re.fullmatch('\\d+[A-Z]', t.char_no) and t.char_no not in bound))
             counts = Counter((r.dim_no for report in active for r in report.records))
             groups = [parent for parent, count in parents.items() if count > 1 and count == counts[parent]]
             if groups and (not options.reporting_slots):

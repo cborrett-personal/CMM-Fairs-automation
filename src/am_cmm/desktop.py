@@ -105,7 +105,7 @@ def _format_package_outcome(outcome):
         f"Transfer coverage {status}.",
         f"{counts['target_rows']} target rows across {counts['result_cells']} Result cells. "
         f"{counts['transferred_targets']} transferred, {counts['partial_targets']} partial targets, "
-        f"{counts['existing_targets']} existing, {counts['unresolved_targets']} held, "
+        f"{counts['existing_targets']} existing retained for review, {counts['unresolved_targets']} held, "
         f"{counts['source_absent_targets']} source absent.",
         f"{counts['source_items']} source items. {counts['selected_readings']} selected readings "
         f"from {counts['unique_selected_sources']} unique sources.",
@@ -113,6 +113,8 @@ def _format_package_outcome(outcome):
         f"{counts['orphan_sources']} orphans, {counts['marker_sources']} report markers.",
         f"{validation} written targets need review. {outcome.out_of_tolerance} out of tolerance.",
     ]
+    if counts.get("replaced_targets"):
+        lines.append(f"{counts['replaced_targets']} Results replaced previous entries; before/after values are in CMM Review.")
     if counts.get("list_targets"):
         lines.append(f"Ordered lists written to {counts['list_targets']} Result cells.")
     if counts["other_article_sources"]:

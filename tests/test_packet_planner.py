@@ -352,7 +352,7 @@ def test_machine_manual_collision_requires_explicit_selection():
     assert authorized.coverage.grouped_unassigned_sources == 1
 
 
-def test_existing_values_and_shared_destinations_are_preserved_independently():
+def test_existing_results_are_replaced_and_shared_destinations_stay_held():
     workbook = form(target("1", 17, existing_result=0, results_present=True),
                     target("2", 18, existing_result='=""', results_present=True),
                     target("3", 19, existing_result=" ", results_present=True),
@@ -361,8 +361,10 @@ def test_existing_values_and_shared_destinations_are_preserved_independently():
                     replace(target("6", 22, shared_results=True), results_cell="G21"))
     source = report("setup A", *(reading(str(index), index * 2) for index in range(1, 7)))
     result = plan(workbook, source)
-    assert dict(result.writes) == {"G20": "3.0120"}
-    assert result.coverage.existing_targets == 3
+    assert dict(result.writes) == {"G17": "3.0120", "J17": "CMM", "G18": "3.0120", "J18": "CMM",
+                                   "G19": "3.0120", "J19": "CMM", "G20": "3.0120"}
+    assert result.coverage.existing_targets == 0
+    assert all('EXISTING_RESULT_REPLACED' in d.reasons for d in result.decisions[:3])
     assert result.coverage.target_rows == 6
     assert result.coverage.result_cells == 5
     assert "EXISTING_TOOLING_CONFLICT" in result.decisions[3].validation_flags
