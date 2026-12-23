@@ -114,7 +114,7 @@ def test_saved_manual_chamfer_requires_a_valid_length_and_angle(tmp_path):
         assert "MANUAL_ANGLE_UNIT_NOT_PRINTED" in selected["Validation"]
 
 
-def test_saved_profile_points_keep_explicit_order_sign_and_current_source_fingerprint(tmp_path):
+def test_profile_support_points_stay_in_review_with_signs_mapping_and_fingerprint(tmp_path):
     form = _form(tmp_path / "input.xlsx")
     with closing(load_workbook(form)) as source:
         sheet = source["AS9102 Form 3"]
@@ -156,19 +156,17 @@ def test_saved_profile_points_keep_explicit_order_sign_and_current_source_finger
         (revised, options_for(revised), ["0.00100", "-0.03221", "+0.02504"]),
     )):
         result = service.transfer_package(form, pdf, tmp_path / f"profile-{index}.xlsx", options=options)
-        assert not result.blocked and result.transferred == 1
-        assert result.target_outcomes[0].disposition == "partial"
-        assert "PROFILE_AGGREGATION_UNVERIFIED" in result.target_outcomes[0].validation_flags
+        assert not result.blocked and result.transferred == 0
+        assert "PROFILE_FINAL_RESULT_NOT_ESTABLISHED" in result.target_outcomes[0].reasons
         with closing(load_workbook(result.output_path)) as book:
             sheet = book["AS9102 Form 3"]
-            assert sheet["G17"].value == "\n".join(expected)
-            assert sheet["J17"].value == "CMM"
-            rows = [row for row in _review(book) if row["Component value"]]
-            assert [row["Source value"] for row in rows] == expected
-            assert [row["Source record"] for row in rows] == ["3", "1", "2"]
-            assert {row["Source column"] for row in rows} == {"Actual"}
-            assert {row["Source role"] for row in rows} == {"profile_points"}
-            assert all("PROFILE_AGGREGATION_UNVERIFIED" in row["Validation"] for row in rows)
+            assert sheet["G17"].value is None and sheet["J17"].value is None
+            rows = [row for row in _review(book) if row["Status"] == "SOURCE"]
+            assert {row["Source Actual"] for row in rows} == set(expected)
+            assert all(row["Report SHA256"] == _digest(pdf) for row in rows)
+            assert all("HELD_EXISTING_BINDING" in row["Mapping proposal"] for row in rows)
+            assert any("source 1 of 3" in row["Mapping proposal"] and row["Source record"] == "3" for row in rows)
+
 
 
 @pytest.mark.parametrize(("layout", "name", "char"), [

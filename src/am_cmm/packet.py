@@ -38,12 +38,16 @@ _CONTROLS = {"parallelism", "perpendicularity", "flatness", "roundness", "runout
 _MAPPED_CONTROLS = {"position", "concentricity", "plane", "profile"}
 _CONTROL_ALIASES = {("distance", "profile"), ("flatness", "plane"), ("plane", "flatness")}
 _QUALITATIVE = {"thread", "visual"}
+_FINAL_RESULT_HOLDS = {"GDT_AXIS_COMPONENT_NOT_FINAL_RESULT", "PROFILE_FINAL_RESULT_NOT_ESTABLISHED",
+                       "COMPOSITE_SEGMENT_MAPPING_REQUIRED", "STANDALONE_DATUM_NO_MEASUREMENT",
+                       "SURFACE_ATTRIBUTE_METHOD_UNVERIFIED", "SURFACE_PARAMETER_CONFLICT"}
 _ALIASES = {
     "radii": "radius", "parralellism": "parallelism", "perpendicular": "perpendicularity",
     "surface finish": "surface", "surface roughness": "surface", "run-out": "runout",
     "total run-out": "total runout", "circular runout": "runout", "circularity": "roundness",
     "notes": "note", "dia/depth": "diameter/depth",
     "pitch circle diameter": "pcd", "formula calculation": "formula",
+    "pitch diameter": "thread pitch diameter",
 }
 _MEAS_CONTROLS = {
     "TP": "position", "FL": "flatness", "RN": "roundness", "PERPENDICULARITY": "perpendicularity",
@@ -112,6 +116,11 @@ def _family(label):
         return axis.groups()
     plane = re.fullmatch(r"(xy|yz|zx)-angle", kind)
     return ("angle", plane[1]) if plane else (kind, "")
+
+
+def _standalone_datum(target):
+    return (_kind(target.type_label) in {'datum', 'datum flag', 'datum identifier'}
+            and re.fullmatch(r'-\s*[A-Z]{1,3}\s*-|\[[A-Z]{1,3}\]|[A-Z]', target.requirement.strip()))
 
 
 def _target_parts(key):
@@ -288,6 +297,8 @@ def _scalar_source(record, target_kind, target_axis, explicit_role):
     printed_axis = record.axis.casefold()
     multisided = bool(record.detail_axis or record.detail_nominal or record.detail_actual
                       or printed_axis not in ("", "x", "y", "z"))
+    if source == "thread pitch diameter" and target_kind == "thread" and not multisided:
+        return "value", False
     if source_axis in ("x", "y", "z") and printed_axis and source_axis != printed_axis:
         return "", False
     if source == "position" and source_axis:
@@ -412,6 +423,16 @@ def _meas_choice(item, target, options, ref, *, component_layout=False):
 
 def _machine_choice(item, target, options, mapped_column, ref, *, component_layout=False):
     r = item.source
+    target_kind, target_axis = _family(target.type_label)
+    if _standalone_datum(target):
+        return None, "STANDALONE_DATUM_NO_MEASUREMENT"
+    if target_kind == "profile" and (_family(r.characteristic)[0] == 'distance'
+                                     or ref and ref.role in {"profile_offset", "profile_points"}):
+        return None, "PROFILE_FINAL_RESULT_NOT_ESTABLISHED"
+    if re.search(r'\bCOMPOSITE\b', target.requirement, re.IGNORECASE) and not (
+        ref and re.search(r'\b(?:UPPER|LOWER)\s+(?:SEGMENT|TIER)\b', target.requirement, re.IGNORECASE)
+    ):
+        return None, "COMPOSITE_SEGMENT_MAPPING_REQUIRED"
     if ref and ref.transform == "unresolved":
         return None, "TRANSFORM_UNVERIFIED"
     if r.actual_column == "MEAS":
@@ -420,7 +441,6 @@ def _machine_choice(item, target, options, mapped_column, ref, *, component_layo
         return None, "UNSUPPORTED_SOURCE_PROFILE"
     if ref and ref.source_component:
         return None, "SOURCE_COMPONENT_UNSUPPORTED"
-    target_kind, target_axis = _family(target.type_label)
     source_kind, _ = _family(r.characteristic)
     role, partial = _scalar_source(r, target_kind, target_axis, ref.role if ref else "")
     if not role:
@@ -456,6 +476,10 @@ def _machine_choice(item, target, options, mapped_column, ref, *, component_layo
             return None, "RESULT_COLUMN_UNRESOLVED"
         column = printed[0]
     token = values.get(column, "")
+    if role == "control" and (_family(r.characteristic)[1] or column == "Actual" and any((
+        r.axis, r.detail_axis, r.detail_actual,
+    ))):
+        return None, "GDT_AXIS_COMPONENT_NOT_FINAL_RESULT"
     if _decimal(token) is None:
         return None, "PRINTED_RESULT_MISSING_OR_UNSUPPORTED"
     can_use_magnitude = (role in {"length", "diameter", "depth", "scalar"} and column == "Actual"
@@ -471,6 +495,10 @@ def _machine_choice(item, target, options, mapped_column, ref, *, component_layo
         flags = ("PROFILE_AGGREGATION_UNVERIFIED", "TOLERANCE_NOT_VERIFIED")
     else:
         flags = _validate(target, selection, r)
+    if source_kind == "thread pitch diameter":
+        flags = (*flags, "THREAD_PITCH_DIAMETER_ONLY")
+    if target_kind in {"position", "concentricity"} and column in {"Deviation", "Error"} and r.actual:
+        flags = (*flags, "LEGACY_RULE_CONFLICT", "EVALUATED_CONTROL_COLUMN_CONVENTION")
     if target_kind == "angle" and "PROGRAM_REQUIREMENT_NOMINAL_CONFLICT" in flags:
         if not (ref and ref.role == "angle" and ref.transform == "identity"):
             return None, "TRANSFORM_UNVERIFIED"
@@ -502,6 +530,10 @@ def _manual_choice(item, target, ref):
     a = item.source
     value = a.text.strip()
     kind, _ = _family(target.type_label)
+    if _standalone_datum(target):
+        return None, "STANDALONE_DATUM_NO_MEASUREMENT"
+    if kind == 'surface' and _PASS.fullmatch(value):
+        return None, "SURFACE_ATTRIBUTE_METHOD_UNVERIFIED"
     role, tooling, partial, validation = "", None, False, ()
     if _UNABLE.fullmatch(value):
         role = "unable"
@@ -518,8 +550,12 @@ def _manual_choice(item, target, ref):
         if not chamfer["unit"]:
             validation = ("MANUAL_ANGLE_UNIT_NOT_PRINTED",)
     elif kind == "surface" and re.fullmatch(
-        rf"(?:Ra\s*{_NUMBER}|{_NUMBER}\s*Ra)(?:\s*[µμu]m)?", value, re.IGNORECASE,
+        rf"(?:R[az]\s*{_NUMBER}|{_NUMBER}\s*R[az])(?:\s*[µμu]m)?", value, re.IGNORECASE,
     ):
+        required = re.search(r'\bR([az])(?=\b|[0-9.])', target.requirement, re.IGNORECASE)
+        reported = re.search(r'R([az])', value, re.IGNORECASE)
+        if required and required[1].casefold() != reported[1].casefold():
+            return None, "SURFACE_PARAMETER_CONFLICT"
         role = "value"
     elif kind in _LENGTHS | {"angle", "diameter/depth"}:
         prefix = {"radius": r"R?\s*", "diameter": r"[Ø⌀ø]?\s*", "diameter/depth": r"[Ø⌀ø]\s*"}.get(kind, "")
@@ -761,7 +797,11 @@ def _resolve_explicit(options, items, active, targets, candidates, issues):
                 if choice and choice.selection.role == "pass" and not _pass_scope_matches(source, (target,)):
                     choice, hold = None, "MANUAL_PASS_QUANTITY_CONFLICT"
             if not choice:
-                if is_meas or binding.component_layout or ref.transform == "unresolved":
+                if hold in _FINAL_RESULT_HOLDS:
+                    proposals[key].append(
+                        f'HELD_EXISTING_BINDING: {binding.target_key}; source {position} of {len(binding.sources)}; '
+                        f'{ref.column}, role {ref.role}, transform {ref.transform}; {options.reference}')
+                if is_meas or binding.component_layout or ref.transform == "unresolved" or hold in _FINAL_RESULT_HOLDS:
                     holds[binding.target_key] = (*holds.get(binding.target_key, ()), hold)
                 else:
                     issues.append(f"INVALID_SOURCE_BINDING: {binding.target_key}: {hold}")
@@ -897,6 +937,8 @@ def _associated_group(group, sources, options, columns, markers):
         source = sources[0]
         printed = source.source.text.strip()
         if _PASS.fullmatch(printed):
+            if any(_family(t.type_label)[0] == 'surface' for t in group):
+                return hold("SURFACE_ATTRIBUTE_METHOD_UNVERIFIED")
             quantity = _PASS.fullmatch(printed)[1]
             if (len(group) > 1 and not quantity) or not _pass_scope_matches(source, group):
                 return hold("MANUAL_PASS_SCOPE_OR_QUANTITY_UNRESOLVED")
@@ -993,10 +1035,16 @@ def _existing_agrees(existing, rendered):
 
 
 def _target_decision(target: Target, choices, notes, *, candidate, blocked, shared_results):
+    if _standalone_datum(target):
+        choices, notes, candidate = (), (*notes, 'STANDALONE_DATUM_NO_MEASUREMENT'), True
     base = TargetDecision(target.char_no, target.results_cell, target.tooling_cell, "unresolved")
     values = tuple(choice.selection.rendered_value for choice in choices)
     rendered = "\n".join(values) if values else None
     validation = list(dict.fromkeys(flag for choice in choices for flag in choice.selection.validation_flags))
+    if re.search(r'[ⓂⓁ]|\b(?:MMC|LMC)\b', target.requirement, re.IGNORECASE):
+        validation.append("BONUS_TOLERANCE_NOT_VERIFIED")
+    if re.search(r'\bCOMPOSITE\b', target.requirement, re.IGNORECASE):
+        validation.append("COMPOSITE_SEGMENT_VALIDATION_PENDING")
     proposed = {choice.tooling for choice in choices}
     tooling = next(iter(proposed)) if len(proposed) == 1 else None
     if target.results_present:
@@ -1031,7 +1079,7 @@ def _target_decision(target: Target, choices, notes, *, candidate, blocked, shar
         if not reasons:
             reasons.append("UNAUTHORIZED_SOURCE_CANDIDATES" if candidate else "SOURCE_ABSENT")
         disposition = "unresolved" if candidate or reasons != ["SOURCE_ABSENT"] else "source_absent"
-        return replace(base, disposition=disposition, reasons=tuple(reasons))
+        return replace(base, disposition=disposition, reasons=tuple(dict.fromkeys(reasons)), validation_flags=tuple(validation))
     if tooling and target.tooling_present and _canonical_tool(tooling) != _canonical_tool(target.existing_tooling):
         validation.append("EXISTING_TOOLING_CONFLICT")
     quantity = _quantity(target.requirement)
@@ -1042,6 +1090,8 @@ def _target_decision(target: Target, choices, notes, *, candidate, blocked, shar
         if any(count != quantity for count in readings_by_meaning.values()):
             notes = (*notes, "PARTIAL_GROUP")
     reason = ("PARTIAL_TARGET", *notes) if any(choice.partial for choice in choices) else notes
+    if any(choice.selection.rule == "SHARED_PARENT_READING" for choice in choices):
+        validation.append("SHARED_SOURCE_NOT_INDIVIDUAL_MEASUREMENTS")
     disposition = "partial" if reason else "transferred"
     if target.results_present:
         reason = (*reason, "EXISTING_RESULT_REPLACED")

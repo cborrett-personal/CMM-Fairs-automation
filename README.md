@@ -81,7 +81,9 @@ Keep unconfirmed associations in `proposed_bindings` and describe any requested 
 
 Set `transform` to `unresolved` when a proposed calculation has no supported transform. The source and requested calculation stay visible in review and the Result stays held under that selector.
 
-To copy supporting GEOPAK points to a Profile target, approve a binding that lists the scalar Distance `Actual` sources in order with role `profile_points` and transform `identity`. The draft copies the signed readings onto consecutive lines and marks profile aggregation as pending.
+Profile Results require an established evaluated control value. Existing `profile_points` and `profile_offset` bindings retain their complete supporting evidence and mapping in CMM Review; they no longer write offsets or point lists into final Profile Results. The importer does not infer profile calculations from a report brand or double an evaluated result.
+
+GD&T coordinate Actuals are held while independent valid measurements continue. Established Position/Concentricity source-column conventions can select a printed evaluated Deviation/Error, with legacy conflicts visible. Numeric pitch diameter is supported only when explicitly labelled; Ra/Rz tokens retain their parameter and precision. Bonus/material-condition and composite-frame issues remain visible in Review, with pre-filled fields 7/8 and existing rows preserved. [Supplied-rule reconciliation and remaining decisions](docs/rule-reconciliation.md)
 
 ## Strict legacy profile and synthetic trials
 
