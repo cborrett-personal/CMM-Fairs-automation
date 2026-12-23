@@ -44,9 +44,22 @@ def default_store_dir():
         return Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'AM CMM to FAIR/rules'
     return Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'am-cmm-fair/rules'
 
-def _form_signature(form):
+def _form_signature(form, *, canonical_labels=True):
     ignored = {'existing_result', 'results_present', 'existing_tooling', 'tooling_present', 'inspection_cells'}
-    payload = {'sheet': form.sheet_name, 'part': form.sheet_path, 'identities': form.identities, 'units': form.units, 'issues': form.issues, 'targets': [{f.name: getattr(t, f.name) for f in fields(t) if f.name not in ignored} for t in form.targets]}
+    targets = []
+    for target in form.targets:
+        evidence = {f.name: getattr(target, f.name) for f in fields(target) if f.name not in ignored}
+        raw = target.raw_char_no
+        if canonical_labels and re.fullmatch(r'[0-9]+[A-Z]', target.char_no) and re.fullmatch(r'[0-9]*[A-Za-z]', raw):
+            # Normalize only the printed characteristic suffix, not requirements,
+            # worksheet names, destination anchors or the retained review evidence.
+            evidence['raw_char_no'] = raw.upper()
+            evidence['characteristic_evidence'] = target.characteristic_evidence.replace(
+                f' raw {raw!r}', f' raw {raw.upper()!r}', 1,
+            )
+        targets.append(evidence)
+    payload = {'sheet': form.sheet_name, 'part': form.sheet_path, 'identities': form.identities,
+               'units': form.units, 'issues': form.issues, 'targets': targets}
     return sha256(_json(payload).encode()).hexdigest()
 
 def register_local_rule(form_path, report_paths, options, *, label, store_dir=None):
@@ -76,6 +89,8 @@ def register_local_rule(form_path, report_paths, options, *, label, store_dir=No
 def _saved_rules(form, hashes, directory):
     result = []
     warnings = []
+    # Earlier records remain valid against their exact original label spelling.
+    signatures = {_form_signature(form), _form_signature(form, canonical_labels=False)}
 
     def unique(pairs):
         if len(dict(pairs)) != len(pairs):
@@ -91,7 +106,7 @@ def _saved_rules(form, hashes, directory):
             options = TransferOptions.from_dict(data['options'])
             if not isinstance(data['label'], str) or not data['label'].strip() or (not isinstance(data['original_workbook_sha256'], str)) or (re.fullmatch('[0-9a-f]{64}', data['original_workbook_sha256']) is None) or (data['original_workbook_sha256'] != options.workbook_sha256) or (set(data['report_sha256s']) != set(options.report_sha256s)):
                 raise ValueError('inconsistent saved rule scope')
-            if data['form_signature'] == _form_signature(form) and set(data['report_sha256s']) == set(hashes):
+            if data['form_signature'] in signatures and set(data['report_sha256s']) == set(hashes):
                 result.append((path.stem, data['label'], replace(options, workbook_sha256=form.sha256, report_sha256s=tuple(hashes))))
         except (ValueError, TypeError, OSError, KeyError):
             warnings.append('A saved local rule could not be validated and was not used.')
