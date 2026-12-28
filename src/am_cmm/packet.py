@@ -1068,6 +1068,26 @@ def _possible_remeasurement(sources):
     return False
 
 
+def _numbered_feature_sequence(sources, target_count):
+    """Recognize a complete, consistent printed feature_1..feature_N sequence."""
+    if any(not isinstance(item.source, Measurement) for item in sources):
+        return False, ''
+    matches = [re.fullmatch(r'(.+)_([1-9][0-9]*)', item.source.element_name.strip()) for item in sources]
+    if not any(matches):
+        return False, ''
+    if not all(matches) or len(sources) != target_count:
+        return False, 'FEATURE_INSTANCE_SEQUENCE_INCOMPLETE'
+    if (len({' '.join(match[1].casefold().split()) for match in matches}) != 1
+            or [int(match[2]) for match in matches] != list(range(1, target_count + 1))):
+        return False, 'FEATURE_INSTANCE_IDENTIFIERS_CONFLICT'
+    programs = [(_family(item.source.characteristic), *map(_decimal, (
+        item.source.nominal, item.source.lower, item.source.upper))) for item in sources]
+    if (any(None in program[1:] or program[2] > program[3] for program in programs)
+            or len(set(programs)) != 1):
+        return False, 'FEATURE_INSTANCE_PROGRAM_CONFLICT'
+    return True, ''
+
+
 def _associated_group(group, sources, options, columns, markers, continuations):
     """Return independently authorized choices and holds for one printed parent."""
     if not sources:
@@ -1201,14 +1221,21 @@ def _associated_group(group, sources, options, columns, markers, continuations):
         if len(selected) < len(group):
             held.update({key: ("PARTIAL_GROUP",) for key in selected})
         return selected, held
-    if named or not options.reporting_slots:
-        return hold("REPORTING_SLOT_OR_EXPLICIT_BINDING_REQUIRED")
+    numbered, numbered_hold = (_numbered_feature_sequence(sources, len(group))
+                              if not named and not options.reporting_slots else (False, ''))
+    if named or not (options.reporting_slots or numbered):
+        reasons = ('REPORTING_SLOT_OR_EXPLICIT_BINDING_REQUIRED',)
+        if numbered_hold:
+            reasons = (*reasons, numbered_hold)
+        return {}, dict.fromkeys(keys, reasons)
     suffixes = [_target_parts(key)[1] for key in keys]
     if suffixes != [chr(ord("A") + index) for index in range(len(suffixes))]:
         return hold("UNVERIFIED_REPORTING_SLOT_STRUCTURE")
     if (len({_family(t.type_label) for t in group}) != 1 or
             len({" ".join(t.requirement.casefold().split()) for t in group}) != 1):
         return hold("REPORTING_SLOTS_REQUIRE_COMPATIBLE_TARGETS")
+    if numbered and any(_quantity(t.requirement) not in (None, 1, len(group)) for t in group):
+        return hold('FEATURE_INSTANCE_QUANTITY_CONFLICT')
     if len({item.evidence.report_sha256 for item in sources}) > 1:
         return hold("REPORTING_SLOT_ORDER_ACROSS_REPORTS_UNVERIFIED")
     if len(sources) > len(group):
@@ -1216,6 +1243,21 @@ def _associated_group(group, sources, options, columns, markers, continuations):
     choices, holds = zip(*(evaluate(item, target) for item, target in zip(sources, group)))
     if not all(choices):
         return hold(next(reason for reason in holds if reason))
+    if numbered:
+        conflicts = {'PROGRAM_REQUIREMENT_NOMINAL_CONFLICT', 'PROGRAM_REQUIREMENT_TOLERANCE_CONFLICT'}
+        if any(conflicts.intersection(choice.selection.validation_flags) for choice in choices):
+            return hold('FEATURE_INSTANCE_REQUIREMENT_CONFLICT')
+        numbered_choices = []
+        for index, (item, target, choice) in enumerate(zip(sources, group, choices), 1):
+            evidence = ' | '.join(filter(None, (
+                choice.selection.ref.mapping_evidence,
+                f'Complete printed feature sequence: {item.source.element_name!r}, index {index} '
+                f'of {len(group)} -> characteristic {target.char_no}; balloon, type and program agreement verified',
+            )))
+            selector = replace(choice.selection.ref, mapping_evidence=evidence)
+            selection = replace(choice.selection, rule='NUMBERED_FEATURE_INSTANCE', ref=selector)
+            numbered_choices.append(replace(choice, selection=selection))
+        return {key: (choice,) for key, choice in zip(keys, numbered_choices)}, {}
     selected = {
         key: (replace(choice, selection=replace(choice.selection, rule="PRINTED_REPORTING_SLOT")),)
         for key, choice in zip(keys, choices)
