@@ -293,8 +293,12 @@ def _metadata(form, proof):
 def _draft_plan(form, proof):
     packet = proof.packet_plan
     highlights = tuple(sorted(
-        decision.destination for decision in packet.decisions
-        if decision.rendered_value is not None and _requires_review(decision) and not packet.blocked
+        decision.destination for target, decision in zip(form.targets, packet.decisions, strict=True)
+        if not packet.blocked and (
+            decision.rendered_value is not None and _requires_review(decision)
+            or ('CONTINUATION_READING_MISSING' in decision.reasons and not target.results_present
+                and not target.issue and not target.shared_results)
+        )
     ))
     return DraftPlan(
         packet.sheet_path, packet.sheet_name, dict(packet.writes), _review_rows(form, packet),
