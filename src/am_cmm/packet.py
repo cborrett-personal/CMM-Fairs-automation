@@ -491,9 +491,17 @@ def _machine_choice(item, target, options, mapped_column, ref, *, component_layo
         return None, 'PCD_TRANSFORM_TARGET_CONFLICT'
     if _standalone_datum(target):
         return None, "STANDALONE_DATUM_NO_MEASUREMENT"
+    reviewed_profile_offset = False
     if target_kind == "profile" and (_family(r.characteristic)[0] == 'distance'
                                      or ref and ref.role in {"profile_offset", "profile_points"}):
-        return None, "PROFILE_FINAL_RESULT_NOT_ESTABLISHED"
+        reviewed_profile_offset = bool(
+            options.test_only and ref and ref.role == 'profile_offset' and ref.mapping_evidence
+            and ref.transform == 'magnitude' and ref.column == 'Actual' and r.actual_column == 'Actual'
+            and _family(r.characteristic) == ('distance', '') and _decimal(r.nominal) == 0
+            and not any((r.axis, r.detail_axis, r.detail_nominal, r.detail_actual))
+        )
+        if not reviewed_profile_offset:
+            return None, "PROFILE_FINAL_RESULT_NOT_ESTABLISHED"
     if re.search(r'\bCOMPOSITE\b', target.requirement, re.IGNORECASE) and not (
         ref and re.search(r'\b(?:UPPER|LOWER)\s+(?:SEGMENT|TIER)\b', target.requirement, re.IGNORECASE)
     ):
@@ -555,8 +563,11 @@ def _machine_choice(item, target, options, mapped_column, ref, *, component_layo
     rendered = token.lstrip("-−") if transform == "magnitude" else token
     selector = ref or SourceRef(*item.key, mapped_column or column, role, transform)
     selection = Selection(selector, column, role, token, rendered,
+                          'APPROVED_TEST_PROFILE_OFFSET' if reviewed_profile_offset else
                           "EXPLICIT_SOURCE_BINDING" if ref else "EXPLICIT_CONTROL_COLUMN" if mapped_column else "NUMBERED_MACHINE")
-    if role == "profile_points":
+    if reviewed_profile_offset:
+        flags = ('PROFILE_SUPPORTING_OFFSET_ONLY', 'PROFILE_EVALUATION_PENDING', 'TOLERANCE_NOT_VERIFIED')
+    elif role == "profile_points":
         flags = ("PROFILE_AGGREGATION_UNVERIFIED", "TOLERANCE_NOT_VERIFIED")
     else:
         flags = _validate(target, selection, r)
@@ -974,7 +985,11 @@ def _resolve_explicit(options, items, active, targets, candidates, issues):
         if proposed and binding.target_key not in result:
             holds[binding.target_key] = ("FEATURE_MAPPING_UNVERIFIED",)
         if not proposed:
-            if _family(target.type_label)[0] == 'pcd' and len(binding.sources) != 1:
+            if (any(c.selection.rule == 'APPROVED_TEST_PROFILE_OFFSET' for c in choices)
+                    and len(binding.sources) != 1):
+                holds[binding.target_key] = ('PROFILE_COPY_REQUIRES_SINGLE_SOURCE',)
+                choices = []
+            elif _family(target.type_label)[0] == 'pcd' and len(binding.sources) != 1:
                 holds[binding.target_key] = ('PCD_FEATURE_MATCH_AMBIGUOUS',)
                 choices = []
             elif binding.component_layout:
