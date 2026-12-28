@@ -729,6 +729,59 @@ def _pass_scope_matches(item, targets):
     return number == len(targets) and all(qty in (None, 1, number) for qty in quantities)
 
 
+def _numbered_continuations(active, groups, associations, candidates, choices, used, notes, proposals):
+    """Authorize only complete, type-compatible gaps between printed numbers."""
+    by_report = defaultdict(list)
+    for item in active:
+        by_report[item.evidence.report_sha256].append(item)
+    result = {}
+    for sequence in by_report.values():
+        ordered = sorted(sequence, key=lambda item: item.order)
+        anchors = [(index, item) for index, item in enumerate(ordered) if item.parent]
+
+        def machine_boundary(index, item):
+            if item.evidence.kind == 'machine':
+                return item.evidence.actual_column == 'Actual'
+            return (item.marker and index + 1 < len(ordered)
+                    and ordered[index + 1].evidence.kind == 'machine'
+                    and ordered[index + 1].parent == item.parent)
+
+        for (left, before), (right, after) in zip(anchors, anchors[1:]):
+            first, last = before.parent, after.parent
+            span = ordered[left + 1:right]
+            gap = int(last) - int(first) - 1
+            if (not span or gap < 1 or first != str(int(first)) or last != str(int(last))
+                    or any(item.parent or item.marker or item.evidence.kind != 'manual'
+                           or _range_bounds(item) for item in span)):
+                continue
+            context = (f'NUMBERED_CONTINUATION: printed contexts {first} '
+                       f'(page {before.evidence.page}, lines {before.evidence.visual_lines}) to {last} '
+                       f'(page {after.evidence.page}, lines {after.evidence.visual_lines})')
+            if gap != len(span):
+                for item in span:
+                    proposals[item.key].append(context + '; reading count does not fill the numbered gap')
+                continue
+            keys = [str(int(first) + step) for step in range(1, gap + 1)]
+            if any(len(groups.get(key, ())) != 1 or groups[key][0].char_no != key
+                   or associations[key] or key in choices or key in notes for key in keys):
+                for item in span:
+                    proposals[item.key].append(context + '; missing, competing or explicitly assigned FAIR targets')
+                continue
+            evaluated = [_manual_choice(item, groups[key][0], None)[0] for item, key in zip(span, keys, strict=True)]
+            if (any(item.key in used for item in span) or not all(evaluated)
+                    or any(choice.selection.role not in {'value', 'diameter'} for choice in evaluated)):
+                for item in span:
+                    proposals[item.key].append(context + '; target types or source ownership are unresolved')
+                continue
+            cmm = machine_boundary(left, before) and machine_boundary(right, after)
+            for item, key in zip(span, keys, strict=True):
+                associations[key].append(item)
+                candidates[item.key] = {key}
+                result[item.key] = cmm
+                proposals[item.key].append(context + f'; source assigned to characteristic {key} in printed order')
+    return result
+
+
 def _same_meaning(choices, *, compound=False):
     if compound and choices and {choice.selection.role for choice in choices} in ({"diameter", "depth"}, {"angle", "length"}):
         return all(count == 1 for count in Counter(c.selection.role for c in choices).values())
@@ -887,7 +940,7 @@ def _possible_remeasurement(sources):
     return False
 
 
-def _associated_group(group, sources, options, columns, markers):
+def _associated_group(group, sources, options, columns, markers, continuations):
     """Return independently authorized choices and holds for one printed parent."""
     if not sources:
         return {}, {}
@@ -906,7 +959,16 @@ def _associated_group(group, sources, options, columns, markers):
 
     def evaluate(item, target):
         if item.evidence.kind == "manual":
-            return _manual_choice(item, target, None)
+            choice, reason = _manual_choice(item, target, None)
+            if choice and item.key in continuations:
+                method = (continuations[item.key] and _family(target.type_label)[0]
+                          in _LENGTHS | {'angle', 'chamfer', 'diameter/depth'})
+                flags = (*choice.selection.validation_flags, 'CONTINUATION_NUMBERING_INFERRED')
+                if method:
+                    flags = (*flags, 'METHOD_FROM_CMM_CONTINUATION_CONTEXT')
+                choice = replace(choice, tooling='CMM' if method else choice.tooling,
+                                 selection=replace(choice.selection, rule='NUMBERED_CONTINUATION', validation_flags=flags))
+            return choice, reason
         parent, _ = _target_parts(target.char_no)
         column = columns.get(target.char_no) or columns.get(parent)
         return _machine_choice(item, target, options, column, None)
@@ -1154,6 +1216,8 @@ def plan_packet(form: Form3, reports: tuple[ParsedReport, ...], options: Transfe
     active = {key: item for key, item in items.items() if article and item.evidence.article == article}
     associates, candidates = _associated_items(active.values(), groups)
     choices, used, notes, proposals = _resolve_explicit(options, items, active, targets, candidates, issues)
+    continuations = _numbered_continuations(active.values(), groups, associates, candidates,
+                                          choices, used, notes, proposals)
     columns = {mapping.target_key: mapping.column for mapping in options.control_columns}
     for key in columns:
         scope = (targets[key],) if key in targets and _target_parts(key)[1] else groups.get(key, ())
@@ -1170,7 +1234,7 @@ def plan_packet(form: Form3, reports: tuple[ParsedReport, ...], options: Transfe
             # the remaining sources. The other suffixes need their own evidence.
             notes.update({t.char_no: ("PARTIALLY_BOUND_GROUP",) for t in remaining})
             continue
-        assignments_for_group, holds = _associated_group(remaining, sources, options, columns, markers[parent])
+        assignments_for_group, holds = _associated_group(remaining, sources, options, columns, markers[parent], continuations)
         choices.update(assignments_for_group)
         notes.update(holds)
         for target in remaining:

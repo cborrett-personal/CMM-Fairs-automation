@@ -289,14 +289,16 @@ def test_thread_pass_quantity_accepts_hyphenated_positive_integer(quantity, pass
     assert dict(result.writes) == ({"G17": "CONFORMS", "J17": "Thread Gauge"} if passes else {})
 
 
-def test_manual_chamfer_without_angle_unit_stays_candidate_until_explicitly_bound():
+def test_bounded_chamfer_continuation_retains_printed_token_and_unit_pending():
     workbook = form(target("1", 17), target("2", 18, "Chamfer"), target("3", 19))
     token = "0.47 X45"
     source = report("setup A", reading("1", 3), reading("3", 12), annotations=(annotation(8, token),))
     pending = plan(workbook, source)
-    assert "G18" not in dict(pending.writes)
+    assert dict(pending.writes)["G18"] == token
+    assert dict(pending.writes)["J18"] == "CMM"
+    assert pending.decisions[1].selections[0].rule == "NUMBERED_CONTINUATION"
     assert pending.sources[-1].candidate_targets == ("2",)
-    assert pending.decisions[1].disposition == "unresolved"
+    assert pending.decisions[1].disposition == "transferred"
     approved = plan(workbook, source, bindings=(TargetBinding("2", (manual_ref(source, 1),)),))
     assert dict(approved.writes)["G18"] == token
     assert "J18" not in dict(approved.writes)

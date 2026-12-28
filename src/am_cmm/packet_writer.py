@@ -230,6 +230,7 @@ def _review_rows(form, packet):
                 "Component value": selection.rendered_value,
                 "Rule": selection.rule,
                 "Validation": "; ".join(selection.validation_flags),
+                "Mapping proposal": source['Mapping proposal'] if selection.rule == 'NUMBERED_CONTINUATION' else row['Mapping proposal'],
             })
     rows.extend(row | {"Status": "SOURCE"} for row in source_rows.values())
     rows.extend({"Status": status, "Reason": message}
