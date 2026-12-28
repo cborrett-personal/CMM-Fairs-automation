@@ -227,6 +227,8 @@ def _review_rows(form, packet):
                 "Source value": selection.raw_token,
                 "Source role": selection.role,
                 "Transform": ref.transform,
+                "Conversion factor": selection.conversion_factor,
+                "Mapping evidence": ref.mapping_evidence,
                 "Component value": selection.rendered_value,
                 "Rule": selection.rule,
                 "Validation": "; ".join(selection.validation_flags),
