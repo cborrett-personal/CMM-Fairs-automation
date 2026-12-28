@@ -323,8 +323,6 @@ def _scalar_source(record, target_kind, target_axis, explicit_role):
         return "length", True
     if target_kind == "chamfer" and explicit_role == "angle" and source == "angle":
         return "angle", True
-    if target_kind == "pcd" and source == "diameter":
-        return "diameter", False
     if target_kind == source and source in _LENGTHS | {"angle"} and target_axis in ("", source_axis or printed_axis):
         return {"diameter": "diameter", "angle": "angle"}.get(source, "length"), False
     return "", False
@@ -421,9 +419,76 @@ def _meas_choice(item, target, options, ref, *, component_layout=False):
     return _Choice(replace(selection, validation_flags=flags), meaning, "CMM", partial, primary), ""
 
 
+def _pcd_feature(record):
+    """A pitch-circle name identifies the measured feature, not a hole on it."""
+    name = re.sub(r'[_-]+', ' ', record.element_name).casefold()
+    return bool(re.search(r'(?<![a-z])pcd(?![a-z])|\bpitch\s+circle\b', name)
+                and not re.search(r'\b(?:holes?|bore|drill)\b', name))
+
+
+def _double_pcd_token(token):
+    with localcontext() as context:
+        context.prec = max(28, len(token) + 4)
+        value = _decimal(token) * 2
+        return format(value, '+f' if token.startswith('+') else 'f')
+
+
+def _pcd_machine_choice(item, target, ref):
+    record = item.source
+    kind, axis = _family(record.characteristic)
+    if record.actual_column != 'Actual' or ref and (ref.column != 'Actual' or ref.source_component):
+        return None, 'PCD_SOURCE_COLUMN_UNVERIFIED'
+    if (record.detail_axis or record.detail_nominal or record.detail_actual
+            or record.axis.casefold() not in ('', axis)):
+        return None, 'PCD_AXIS_MEANING_UNVERIFIED'
+    transform = ref.transform if ref else 'identity'
+    if transform not in ('identity', 'pcd_radius_to_diameter'):
+        return None, 'PCD_TRANSFORM_UNVERIFIED'
+    named = _pcd_feature(record)
+    reviewed = bool(ref and transform == 'pcd_radius_to_diameter' and ref.mapping_evidence)
+    definition = f'Printed feature {record.element_name!r}; measurement type {record.characteristic!r}'
+    if kind == 'diameter' and not axis:
+        if transform == 'pcd_radius_to_diameter':
+            return None, 'PCD_DIAMETER_MUST_NOT_BE_DOUBLED'
+        if not named:
+            return None, 'PCD_FEATURE_NOT_IDENTIFIED'
+        role, transform, evidence = 'diameter', 'identity', definition
+    elif (kind == 'radius' and not axis) or (kind == 'position' and axis in ('x', 'y')):
+        if not (reviewed or kind == 'radius' and named):
+            return None, 'PCD_RADIUS_MAPPING_UNVERIFIED'
+        role, transform = 'length', 'pcd_radius_to_diameter'
+        evidence = ref.mapping_evidence if reviewed else definition
+    else:
+        return None, 'PCD_SOURCE_MEANING_UNVERIFIED'
+    if ref and ref.role not in ('auto', 'scalar', role):
+        return None, 'PCD_SOURCE_ROLE_UNVERIFIED'
+    if (value := _decimal(record.actual)) is None:
+        return None, 'PCD_ACTUAL_MISSING_OR_UNSUPPORTED'
+    if value < 0 or (_decimal(record.nominal) is not None and _decimal(record.nominal) < 0):
+        return None, 'PCD_SIZE_SIGN_UNVERIFIED'
+    rendered = _double_pcd_token(record.actual) if transform == 'pcd_radius_to_diameter' else record.actual
+    selector = replace(ref, role=role, transform=transform, mapping_evidence=evidence) if ref else SourceRef(
+        *item.key, 'Actual', role, transform, mapping_evidence=evidence)
+    rule = 'PCD_RADIUS_TO_DIAMETER' if transform == 'pcd_radius_to_diameter' else 'PCD_DIAMETER_ACTUAL'
+    selection = Selection(selector, 'Actual', role, record.actual, rendered, rule,
+                          conversion_factor='2' if transform == 'pcd_radius_to_diameter' else '1')
+    flags = _validate(target, selection, record)
+    if 'PROGRAM_REQUIREMENT_NOMINAL_CONFLICT' in flags:
+        return None, 'PCD_REQUIREMENT_NOMINAL_CONFLICT'
+    if _printed_program_oot(record, record.actual):
+        flags = (*flags, 'PROGRAM_OUT_OF_TOLERANCE')
+    if transform == 'pcd_radius_to_diameter':
+        flags = (*flags, 'PCD_RADIUS_CONVERTED')
+    return _Choice(replace(selection, validation_flags=flags), 'pcd:diameter', 'CMM'), ''
+
+
 def _machine_choice(item, target, options, mapped_column, ref, *, component_layout=False):
     r = item.source
     target_kind, target_axis = _family(target.type_label)
+    if target_kind == 'pcd':
+        return _pcd_machine_choice(item, target, ref)
+    if ref and ref.transform == 'pcd_radius_to_diameter':
+        return None, 'PCD_TRANSFORM_TARGET_CONFLICT'
     if _standalone_datum(target):
         return None, "STANDALONE_DATUM_NO_MEASUREMENT"
     if target_kind == "profile" and (_family(r.characteristic)[0] == 'distance'
@@ -530,6 +595,8 @@ def _manual_choice(item, target, ref):
     a = item.source
     value = a.text.strip()
     kind, _ = _family(target.type_label)
+    if kind == 'pcd':
+        return None, 'PCD_SOURCE_MEANING_UNVERIFIED'
     if _standalone_datum(target):
         return None, "STANDALONE_DATUM_NO_MEASUREMENT"
     if kind == 'surface' and _PASS.fullmatch(value):
@@ -643,6 +710,8 @@ def _validate(target, selection, record=None):
         if record and nominal is not None and (program := _decimal(record.nominal)) is not None:
             if selection.ref.transform == "magnitude":
                 program = abs(program)
+            elif selection.ref.transform == 'pcd_radius_to_diameter':
+                program *= 2
             if program != nominal:
                 validation.append("PROGRAM_REQUIREMENT_NOMINAL_CONFLICT")
         if record and lower is not None and upper is not None:
@@ -653,6 +722,8 @@ def _validate(target, selection, record=None):
                     left, right = program_limits
                     abs_limits = sorted((abs(left), abs(right)))
                     program_limits = (0 if left <= 0 <= right else abs_limits[0], abs_limits[1])
+                elif selection.ref.transform == 'pcd_radius_to_diameter':
+                    program_limits = tuple(value * 2 for value in program_limits)
                 if program_limits != (lower, upper):
                     validation.append("PROGRAM_REQUIREMENT_TOLERANCE_CONFLICT")
     return tuple(validation)
@@ -825,8 +896,26 @@ def _resolve_explicit(options, items, active, targets, candidates, issues):
         choices = []
         claims = []
         has_meas = False
-        pending_transform = any(ref.transform == "unresolved" for ref in binding.sources)
-        for position, ref in enumerate(binding.sources, 1):
+        refs = binding.sources
+        if not proposed and _family(target.type_label)[0] == 'pcd' and len(refs) == 1:
+            original = active.get(_ref_key(refs[0]))
+            parent, suffix = _target_parts(target.char_no)
+            initial = (_pcd_machine_choice(original, target, refs[0])[0]
+                       if original and isinstance(original.source, Measurement) and original.parent == parent else None)
+            if not suffix and initial and initial.selection.rule == 'PCD_RADIUS_TO_DIAMETER':
+                direct = [choice for item in active.values()
+                          if item.parent == parent and isinstance(item.source, Measurement)
+                          for choice, _ in (_pcd_machine_choice(item, target, None),)
+                          if choice and choice.selection.rule == 'PCD_DIAMETER_ACTUAL']
+                if len(direct) > 1:
+                    holds[binding.target_key] = ('PCD_FEATURE_MATCH_AMBIGUOUS',)
+                    refs = ()
+                elif direct:
+                    proposals[original.key].append('PCD_DIAMETER_PREFERRED: uniquely matched printed diameter '
+                                                   'takes precedence over this reviewed radius conversion')
+                    refs = (direct[0].selection.ref,)
+        pending_transform = any(ref.transform == "unresolved" for ref in refs)
+        for position, ref in enumerate(refs, 1):
             key = _ref_key(ref)
             source = items.get(key)
             if source is None or source.marker:
@@ -870,11 +959,12 @@ def _resolve_explicit(options, items, active, targets, candidates, issues):
                 if choice and choice.selection.role == "pass" and not _pass_scope_matches(source, (target,)):
                     choice, hold = None, "MANUAL_PASS_QUANTITY_CONFLICT"
             if not choice:
-                if hold in _FINAL_RESULT_HOLDS:
+                if hold in _FINAL_RESULT_HOLDS or hold.startswith('PCD_'):
                     proposals[key].append(
                         f'HELD_EXISTING_BINDING: {binding.target_key}; source {position} of {len(binding.sources)}; '
                         f'{ref.column}, role {ref.role}, transform {ref.transform}; {options.reference}')
-                if is_meas or binding.component_layout or ref.transform == "unresolved" or hold in _FINAL_RESULT_HOLDS:
+                if (is_meas or binding.component_layout or ref.transform == "unresolved"
+                        or hold in _FINAL_RESULT_HOLDS or hold.startswith('PCD_')):
                     holds[binding.target_key] = (*holds.get(binding.target_key, ()), hold)
                 else:
                     issues.append(f"INVALID_SOURCE_BINDING: {binding.target_key}: {hold}")
@@ -884,7 +974,10 @@ def _resolve_explicit(options, items, active, targets, candidates, issues):
         if proposed and binding.target_key not in result:
             holds[binding.target_key] = ("FEATURE_MAPPING_UNVERIFIED",)
         if not proposed:
-            if binding.component_layout:
+            if _family(target.type_label)[0] == 'pcd' and len(binding.sources) != 1:
+                holds[binding.target_key] = ('PCD_FEATURE_MATCH_AMBIGUOUS',)
+                choices = []
+            elif binding.component_layout:
                 reason = ""
                 if len(choices) < 2 or len(choices) != len(binding.sources):
                     reason = "COMPONENT_LAYOUT_INCOMPLETE"
@@ -996,6 +1089,16 @@ def _associated_group(group, sources, options, columns, markers, continuations):
         return _machine_choice(item, target, options, column, None)
 
     manual = "manual" in kinds
+    if len(group) == 1 and _family(group[0].type_label)[0] == 'pcd' and not _target_parts(keys[0])[1]:
+        evaluated = [evaluate(item, group[0]) for item in sources]
+        valid = [choice for choice, _ in evaluated if choice]
+        direct = [choice for choice in valid if choice.selection.rule == 'PCD_DIAMETER_ACTUAL']
+        preferred = direct or valid
+        if len(preferred) > 1:
+            return hold('PCD_FEATURE_MATCH_AMBIGUOUS')
+        if not preferred:
+            return hold(next(reason for _, reason in evaluated if reason))
+        return {keys[0]: (preferred[0],)}, {}
     if len(sources) == 1 and len(group) > 1 and all(_target_parts(key)[1] for key in keys):
         source = sources[0]
         parent, _ = _target_parts(keys[0])

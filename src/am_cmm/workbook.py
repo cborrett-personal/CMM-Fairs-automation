@@ -94,6 +94,7 @@ _REVIEW_HEADERS = (
     'Proposed tooling', 'Tooling written', 'Target validation',
     'Source component', 'Source unit', 'Source verification', 'Source bbox (PDF pt)',
     'Source extraction', 'Source review reference', 'Mapping proposal',
+    'Conversion factor', 'Mapping evidence',
 )
 
 

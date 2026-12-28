@@ -88,6 +88,7 @@ class SourceRef:
     role: str = "auto"
     transform: str = "identity"
     source_component: str = ""
+    mapping_evidence: str = ""
 
     def __post_init__(self):
         _fingerprint(self.report_sha256)
@@ -101,7 +102,7 @@ class SourceRef:
         if self.role not in ("auto", "scalar", "control", "diameter", "depth", "length", "angle",
                              "profile_offset", "profile_points", "value", "pass", "unable", "note"):
             raise ValueError("Unsupported source role")
-        if self.transform not in ("identity", "magnitude", "unresolved"):
+        if self.transform not in ("identity", "magnitude", "unresolved", "pcd_radius_to_diameter"):
             raise ValueError("Unsupported transform")
         if self.kind == "manual" and self.transform != "identity":
             raise ValueError("Manual annotations preserve their printed tokens")
@@ -109,6 +110,7 @@ class SourceRef:
         if component and self.kind != "machine":
             raise ValueError("Only a machine selector can identify a source component")
         object.__setattr__(self, "source_component", component)
+        object.__setattr__(self, "mapping_evidence", _string(self.mapping_evidence, "Mapping evidence", optional=True))
 
 
 @dataclass(frozen=True)
@@ -268,6 +270,7 @@ class Selection:
     rendered_value: str
     rule: str
     validation_flags: tuple[str, ...] = ()
+    conversion_factor: str = ""
 
 
 @dataclass(frozen=True)
