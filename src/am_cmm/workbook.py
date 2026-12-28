@@ -1595,7 +1595,7 @@ def _reopen(path, review_name, plan):
         review = package.sheets.get(review_name.casefold())
         if review is None or not _is_review(review):
             raise ValueError('Draft validation could not find the appended review worksheet')
-        if plan.writes:
+        if plan.writes or plan.highlights:
             form = package.sheets[plan.sheet_name.casefold()]
             for address, value in plan.writes.items():
                 point = _coordinate(address)

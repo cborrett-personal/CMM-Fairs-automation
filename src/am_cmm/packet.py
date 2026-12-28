@@ -730,7 +730,7 @@ def _pass_scope_matches(item, targets):
 
 
 def _numbered_continuations(active, groups, associations, candidates, choices, used, notes, proposals):
-    """Authorize only complete, type-compatible gaps between printed numbers."""
+    """Authorize typed gaps, or a typed prefix ending at a printed inability range."""
     by_report = defaultdict(list)
     for item in active:
         by_report[item.evidence.report_sha256].append(item)
@@ -750,14 +750,31 @@ def _numbered_continuations(active, groups, associations, candidates, choices, u
             first, last = before.parent, after.parent
             span = ordered[left + 1:right]
             gap = int(last) - int(first) - 1
-            if (not span or gap < 1 or first != str(int(first)) or last != str(int(last))
-                    or any(item.parent or item.marker or item.evidence.kind != 'manual'
-                           or _range_bounds(item) for item in span)):
+            if (not span or gap < 1 or first != str(int(first)) or last != str(int(last))):
                 continue
             context = (f'NUMBERED_CONTINUATION: printed contexts {first} '
                        f'(page {before.evidence.page}, lines {before.evidence.visual_lines}) to {last} '
                        f'(page {after.evidence.page}, lines {after.evidence.visual_lines})')
-            if gap != len(span):
+            missing = []
+            bounds = _range_bounds(span[-1])
+            if bounds:
+                start, end = bounds
+                if (start != str(int(start)) or end != str(int(end))
+                        or not int(first) < int(start) <= int(end) == int(last) - 1):
+                    continue
+                range_item = span[-1]
+                span = span[:-1]
+                gap = int(start) - int(first) - 1
+                if len(span) > gap or gap > len(groups):
+                    continue
+                missing = [str(int(first) + step) for step in range(len(span) + 1, gap + 1)]
+                context += (f'; {range_item.evidence.source_name} SHA-256 {range_item.evidence.report_sha256}; '
+                            f'printed range {start}-{end}: {range_item.source.text} '
+                            f'(page {range_item.evidence.page}, lines {range_item.evidence.visual_lines})')
+            if any(item.parent or item.marker or item.evidence.kind != 'manual'
+                   or _range_bounds(item) for item in span):
+                continue
+            if not bounds and gap != len(span):
                 for item in span:
                     proposals[item.key].append(context + '; reading count does not fill the numbered gap')
                 continue
@@ -767,14 +784,17 @@ def _numbered_continuations(active, groups, associations, candidates, choices, u
                 for item in span:
                     proposals[item.key].append(context + '; missing, competing or explicitly assigned FAIR targets')
                 continue
-            evaluated = [_manual_choice(item, groups[key][0], None)[0] for item, key in zip(span, keys, strict=True)]
+            assigned = keys[:len(span)]
+            evaluated = [_manual_choice(item, groups[key][0], None)[0] for item, key in zip(span, assigned, strict=True)]
             if (any(item.key in used for item in span) or not all(evaluated)
                     or any(choice.selection.role not in {'value', 'diameter'} for choice in evaluated)):
                 for item in span:
                     proposals[item.key].append(context + '; target types or source ownership are unresolved')
                 continue
             cmm = machine_boundary(left, before) and machine_boundary(right, after)
-            for item, key in zip(span, keys, strict=True):
+            for key in missing:
+                notes[key] = ('CONTINUATION_READING_MISSING', context + '; no printed reading for this target before the stated range')
+            for item, key in zip(span, assigned, strict=True):
                 associations[key].append(item)
                 candidates[item.key] = {key}
                 result[item.key] = cmm
@@ -966,6 +986,8 @@ def _associated_group(group, sources, options, columns, markers, continuations):
                 flags = (*choice.selection.validation_flags, 'CONTINUATION_NUMBERING_INFERRED')
                 if method:
                     flags = (*flags, 'METHOD_FROM_CMM_CONTINUATION_CONTEXT')
+                elif not choice.tooling and _family(target.type_label)[0] == 'surface':
+                    flags = (*flags, 'TOOLING_METHOD_NOT_STATED')
                 choice = replace(choice, tooling='CMM' if method else choice.tooling,
                                  selection=replace(choice.selection, rule='NUMBERED_CONTINUATION', validation_flags=flags))
             return choice, reason
