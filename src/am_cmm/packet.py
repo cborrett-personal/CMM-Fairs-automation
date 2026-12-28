@@ -1224,7 +1224,10 @@ def _associated_group(group, sources, options, columns, markers, continuations):
     numbered, numbered_hold = (_numbered_feature_sequence(sources, len(group))
                               if not named and not options.reporting_slots else (False, ''))
     if named or not (options.reporting_slots or numbered):
-        return hold(numbered_hold or "REPORTING_SLOT_OR_EXPLICIT_BINDING_REQUIRED")
+        reasons = ('REPORTING_SLOT_OR_EXPLICIT_BINDING_REQUIRED',)
+        if numbered_hold:
+            reasons = (*reasons, numbered_hold)
+        return {}, dict.fromkeys(keys, reasons)
     suffixes = [_target_parts(key)[1] for key in keys]
     if suffixes != [chr(ord("A") + index) for index in range(len(suffixes))]:
         return hold("UNVERIFIED_REPORTING_SLOT_STRUCTURE")
