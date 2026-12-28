@@ -85,7 +85,7 @@ def test_no_saved_rule_copies_independent_matches_and_reviews_unassigned_group(t
     assert not result.blocked
     assert (values['G17'],values['J17'])==('10.0042','CMM')
     assert values['G18'] is values['G22'] is values['J18'] is values['J22'] is None
-    assert 'REPORTING_SLOT_OR_EXPLICIT_BINDING_REQUIRED' in review
+    assert 'FEATURE_INSTANCE_IDENTIFIERS_CONFLICT' in review
     assert '5.0040' in review and '5.0060' in review
     assert 'AUTOMATIC_BASELINE' in review
 

@@ -267,7 +267,8 @@ def test_case_only_copy_reuses_confirmed_order_without_enabling_other_groups(tmp
     form=make_workbook(tmp_path/'job.xlsx',layout,mutate=edit)
     report=make_pdf(tmp_path/'report.pdf',record_overrides={
         1:{'line':'900'},2:{'line':'100'},
-        4:{'dim':'14','nominal':'25.000','actual':'25.0600','upper':'+0.100','lower':'-0.100'},
+        3:{'element_name':'LEFT_LOCATION'},
+        4:{'dim':'14','element_name':'RIGHT_LOCATION','nominal':'25.000','actual':'25.0600','upper':'+0.100','lower':'-0.100'},
     })
     parsed=parse_cmm(report)
     ordered=sorted(((i,m) for i,m in enumerate(parsed.records,1) if m.dim_no=='13'),key=lambda pair:(pair[1].page,pair[1].visual_lines))
